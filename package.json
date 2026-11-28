@@ -1,0 +1,24 @@
+{
+  "name": "notes",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "check": "tsc && tsc -p worker/tsconfig.json && vite build && wrangler deploy --dry-run",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "worker:dev": "wrangler dev",
+    "worker:deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261128.1",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.0",
+    "wrangler": "^4.169.0"
+  },
+  "dependencies": {
+    "@milkdown/crepe": "^7.23.1",
+    "@sqlite.org/sqlite-wasm": "^3.54.1-build1"
+  }
+}

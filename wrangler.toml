@@ -1,0 +1,15 @@
+name = "burgy-notes"
+main = "worker/index.ts"
+compatibility_date = "2026-11-28"
+
+[vars]
+APP_ORIGIN = "https://bur.gy"
+ALLOWED_EMAIL = "jburgy@gmail.com"
+OAUTH_CALLBACK_URL = "https://notes-api.bur.gy/auth/callback"
+
+[[r2_buckets]]
+binding = "NOTES_BUCKET"
+bucket_name = "burgy-notes"
+
+[observability]
+enabled = true
