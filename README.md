@@ -6,6 +6,9 @@ WASM, persists serialized snapshots in the Origin Private File System (OPFS),
 and optionally checks the snapshot out from Cloudflare R2 through an
 authenticated Worker.
 
+See [DESIGN.md](./DESIGN.md) for the short, grug-oriented rationale behind the
+storage, editor, and synchronization decisions.
+
 ## Components
 
 - **SQLite data model:** [`@sqlite.org/sqlite-wasm`](https://github.com/sqlite/sqlite-wasm)
