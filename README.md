@@ -27,6 +27,10 @@ authenticated Worker.
   lease. Other devices can open the cloud database read-only.
 - **Safe upload:** complete database snapshots use ETag preconditions, and the
   Durable Object validates the lease as it writes to R2.
+- **Safe cloud open:** byte-identical cloud and local databases reuse the
+  current OPFS file without a prompt or backup. A differing cloud copy prompts
+  before replacement and preserves one recovery file named
+  `notes-before-cloud.sqlite3`.
 
 Datasette is not the right fit for this client-first application because it is
 principally a server-side read/exploration product.

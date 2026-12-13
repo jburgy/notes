@@ -240,27 +240,32 @@ async function syncNow() {
     setEditorMode()
 
     const remote = await sync.download()
+    let cloudMatchedLocal = false
     if (remote.status === 'ok') {
-      if (
-        !window.confirm(
-          `Open the cloud copy from ${formatTime(new Date(remote.updatedAt ?? Date.now()))}? Local changes will be preserved as an OPFS backup.`,
-        )
-      ) {
-        await sync.release(clientId)
-        cloudMode = 'local'
-        setEditorMode()
-        syncStatus.textContent = 'Cloud open cancelled'
-        return
+      const local = database.export()
+      cloudMatchedLocal = bytesEqual(local, remote.data)
+      if (!cloudMatchedLocal) {
+        if (
+          !window.confirm(
+            `Open the cloud copy from ${formatTime(new Date(remote.updatedAt ?? Date.now()))}? The current local database will replace the single OPFS recovery copy.`,
+          )
+        ) {
+          await sync.release(clientId)
+          cloudMode = 'local'
+          setEditorMode()
+          syncStatus.textContent = 'Cloud open cancelled'
+          return
+        }
+        await saveRemoteConflictSnapshot(local)
+        const replacement = await NotesDatabase.open(remote.data)
+        database.close()
+        database = replacement
+        activeNote = database.list()[0] ?? database.create('New note')
+        await persist()
+        renderNotes()
+        await openNote(activeNote.id)
       }
-      await saveRemoteConflictSnapshot()
-      const replacement = await NotesDatabase.open(remote.data)
-      database.close()
-      database = replacement
       remoteEtag = remote.etag
-      activeNote = database.list()[0] ?? database.create('New note')
-      await persist()
-      renderNotes()
-      await openNote(activeNote.id)
     } else if (remote.status === 'missing' && lease.acquired) {
       remoteEtag = undefined
       cloudDirty = true
@@ -268,7 +273,7 @@ async function syncNow() {
     }
 
     syncStatus.textContent = lease.acquired
-      ? `Read/write until ${formatTime(new Date(lease.expiresAt))}`
+      ? `${cloudMatchedLocal ? 'Cloud copy matches local; ' : ''}Read/write until ${formatTime(new Date(lease.expiresAt))}`
       : `Read-only; another device holds the write lease until ${formatTime(new Date(lease.expiresAt))}`
   } catch (error) {
     syncStatus.textContent = `Sync failed: ${messageOf(error)}`
@@ -326,10 +331,8 @@ function signIn() {
   }, 250)
 }
 
-async function saveRemoteConflictSnapshot() {
-  const exported = database.export()
-  const filename = `notes-conflict-${new Date().toISOString().replaceAll(':', '-')}.sqlite3`
-  await writeLocalSnapshot(exported, filename)
+async function saveRemoteConflictSnapshot(data: Uint8Array) {
+  await writeLocalSnapshot(data, 'notes-before-cloud.sqlite3')
 }
 
 newButton.addEventListener('click', async () => {
@@ -426,6 +429,14 @@ function formatTime(value: Date) {
 
 function messageOf(error: unknown) {
   return error instanceof Error ? error.message : String(error)
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array) {
+  if (left.byteLength !== right.byteLength) return false
+  for (let index = 0; index < left.byteLength; index += 1) {
+    if (left[index] !== right[index]) return false
+  }
+  return true
 }
 
 function getClientId() {
