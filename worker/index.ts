@@ -33,7 +33,7 @@ export default {
         new Response(null, {
           status: 204,
           headers: {
-            'Set-Cookie': `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
+            'Set-Cookie': `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`,
           },
         }),
         cors,
@@ -167,7 +167,7 @@ async function completeOAuth(request: Request, env: Env) {
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Set-Cookie': `${SESSION_COOKIE}=${session}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax`,
+        'Set-Cookie': `${SESSION_COOKIE}=${session}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=None`,
       },
     },
   )

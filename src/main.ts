@@ -317,7 +317,13 @@ function setEditorMode() {
 }
 
 function signIn() {
-  window.open(sync.loginUrl, 'google-sign-in', 'popup,width=520,height=720')
+  const popup = window.open(sync.loginUrl, 'google-sign-in', 'popup,width=520,height=720')
+  if (!popup) return
+  const checkClosed = window.setInterval(() => {
+    if (!popup.closed) return
+    window.clearInterval(checkClosed)
+    void refreshIdentity()
+  }, 250)
 }
 
 async function saveRemoteConflictSnapshot() {
@@ -379,6 +385,10 @@ window.addEventListener('beforeunload', (event) => {
 })
 
 window.addEventListener('focus', () => void refreshIdentity())
+window.addEventListener('message', (event) => {
+  if (event.origin !== new URL(apiUrl).origin) return
+  if (event.data?.type === 'notes-auth-complete') void refreshIdentity()
+})
 
 function requiredElement<T extends Element>(selector: string): T {
   const element = document.querySelector<T>(selector)
