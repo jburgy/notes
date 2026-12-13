@@ -10,7 +10,8 @@ import { readLocalSnapshot, writeLocalSnapshot } from './opfs'
 import { SyncClient } from './sync'
 import './style.css'
 
-const apiUrl = import.meta.env.VITE_SYNC_API_URL || 'https://notes-api.bur.gy'
+const apiUrl =
+  import.meta.env.VITE_SYNC_API_URL || 'https://burgy-notes.jburgy.workers.dev'
 const sync = new SyncClient(apiUrl)
 const app = requiredElement<HTMLDivElement>('#app')
 

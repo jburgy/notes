@@ -72,10 +72,10 @@ site resolves below it at:
 2. The first Worker deployment creates the SQLite-backed Durable Object class
    declared in `wrangler.toml`; no separate Durable Object database is needed.
 3. Create a Google OAuth web application.
-4. Register `https://notes-api.bur.gy/auth/callback` as an authorized redirect
+4. Register
+   `https://burgy-notes.jburgy.workers.dev/auth/callback` as an authorized redirect
    URI.
-5. Set `notes-api.bur.gy` as a Cloudflare custom domain for the Worker.
-6. Store Worker secrets without committing them:
+5. Store Worker secrets without committing them:
 
    ```sh
    npx wrangler secret put GOOGLE_CLIENT_ID
@@ -83,7 +83,7 @@ site resolves below it at:
    npx wrangler secret put SESSION_SECRET
    ```
 
-7. Deploy:
+6. Deploy:
 
    ```sh
    npm run worker:deploy

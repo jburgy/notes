@@ -26,7 +26,7 @@ jobs:
       - run: npm ci
       - run: npm run build
         env:
-          VITE_SYNC_API_URL: https://notes-api.bur.gy
+          VITE_SYNC_API_URL: https://burgy-notes.jburgy.workers.dev
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
