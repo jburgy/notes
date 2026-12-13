@@ -7,6 +7,12 @@ type RemoteSnapshot =
   | { status: 'not-modified'; etag?: string }
   | { status: 'missing' }
 
+export interface Lease {
+  acquired: boolean
+  expiresAt: string
+  owner?: string
+}
+
 export class SyncClient {
   private readonly apiUrl: string
 
@@ -58,12 +64,25 @@ export class SyncClient {
     }
   }
 
-  async upload(data: Uint8Array, etag?: string) {
+  async acquire(clientId: string) {
+    return this.lease('/lease', 'POST', clientId)
+  }
+
+  async renew(clientId: string) {
+    return this.lease('/lease/renew', 'POST', clientId)
+  }
+
+  async release(clientId: string) {
+    return this.lease('/lease', 'DELETE', clientId)
+  }
+
+  async upload(data: Uint8Array, etag: string | undefined, clientId: string) {
     const response = await fetch(`${this.apiUrl}/database`, {
       method: 'PUT',
       credentials: 'include',
       headers: {
         'Content-Type': 'application/x-sqlite3',
+        'X-Notes-Client': clientId,
         ...(etag ? { 'If-Match': etag } : {}),
       },
       body: data as BodyInit,
@@ -76,6 +95,16 @@ export class SyncClient {
     const uploadedEtag = response.headers.get('ETag')
     if (!uploadedEtag) throw new Error('Upload did not return an ETag')
     return { etag: uploadedEtag }
+  }
+
+  private async lease(path: string, method: string, clientId: string) {
+    const response = await fetch(`${this.apiUrl}${path}`, {
+      method,
+      credentials: 'include',
+      headers: { 'X-Notes-Client': clientId },
+    })
+    if (!response.ok) throw await responseError(response)
+    return (await response.json()) as Lease
   }
 }
 

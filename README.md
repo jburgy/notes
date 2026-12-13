@@ -3,7 +3,7 @@
 A local-first web notes editor for <https://bur.gy/notes>. Notes are rows in a
 real SQLite application file. The browser edits SQLite with official SQLite
 WASM, persists serialized snapshots in the Origin Private File System (OPFS),
-and optionally synchronizes the snapshot to Cloudflare R2 through an
+and optionally checks the snapshot out from Cloudflare R2 through an
 authenticated Worker.
 
 ## Components
@@ -11,10 +11,8 @@ authenticated Worker.
 - **SQLite data model:** [`@sqlite.org/sqlite-wasm`](https://github.com/sqlite/sqlite-wasm)
   follows SQLite's
   [application file format guidance](https://www.sqlite.org/appfileformat.html).
-- **Markdown editing:** [Milkdown](https://milkdown.dev/) provides a rich-text
-  editor backed by ProseMirror and Markdown/Remark.
-- **Org mode:** notes can switch between Milkdown Markdown and an Org source
-  editor. A native Org AST-to-ProseMirror bridge is a planned enhancement.
+- **Markdown editing:** a two-column view combines a CodeMirror source editor
+  with a rendered preview. Preview updates are debounced and sanitized.
 - **Client storage:** the browser OPFS API stores a serialized SQLite file.
   This intentionally avoids SQLite's SharedArrayBuffer-backed OPFS VFS because
   GitHub Pages cannot set the required `Cross-Origin-Opener-Policy` and
@@ -25,27 +23,24 @@ authenticated Worker.
 - **Authentication:** a Cloudflare Worker performs the Google OAuth code flow
   with PKCE. Only `jburgy@gmail.com` is accepted, and Google/client secrets stay
   on the Worker.
-- **Conflict handling:** uploads use ETags. A different remote snapshot is
-  downloaded and the user is asked before replacing the local database; the
-  local file is preserved in OPFS as a conflict backup.
+- **Single writer:** a Durable Object grants one ten-minute, renewable write
+  lease. Other devices can open the cloud database read-only.
+- **Safe upload:** complete database snapshots use ETag preconditions, and the
+  Durable Object validates the lease as it writes to R2.
 
 Datasette is not the right fit for this client-first application because it is
-principally a server-side read/exploration product. Datasette's ideas about
-portable SQLite files remain useful, but not its runtime.
+principally a server-side read/exploration product.
 
 ## Current synchronization model
 
-Version one synchronizes **whole database snapshots**. It is designed for a
-single user's sequential editing across devices, not simultaneous editing on
-multiple tabs. ETag checks detect a stale snapshot but cannot make two
-independent R2 writes atomic.
+Synchronization uses **whole database snapshots**, intentionally. The first
+client to acquire the lease receives read/write access; later clients receive a
+read-only cloud copy. A write lease expires after ten minutes and the writer
+renews it every minute while the page is open.
 
-For true multi-master, offline, simultaneous editing, the next step is
-[CR-SQLite](https://vlcn.io/docs/cr-sqlite/intro): make the replicated tables
-CRDT-backed, exchange CR-SQLite changesets, and periodically materialize an R2
-snapshot. Another option is to store immutable operation objects in R2 and
-replay them locally. Do not pretend that last-write-wins whole-file copying is
-CRDT synchronization.
+This is old-style checkout, not merging: a second writer waits for the lease or
+continues in read-only mode. WAL streaming and CRDT synchronization are not
+part of the model.
 
 ## Local development
 
@@ -74,11 +69,13 @@ site resolves below it at:
 ## Configure Google authentication and R2
 
 1. Create a Cloudflare R2 bucket named `burgy-notes`.
-2. Create a Google OAuth web application.
-3. Register `https://notes-api.bur.gy/auth/callback` as an authorized redirect
+2. The first Worker deployment creates the SQLite-backed Durable Object class
+   declared in `wrangler.toml`; no separate Durable Object database is needed.
+3. Create a Google OAuth web application.
+4. Register `https://notes-api.bur.gy/auth/callback` as an authorized redirect
    URI.
-4. Set `notes-api.bur.gy` as a Cloudflare custom domain for the Worker.
-5. Store Worker secrets without committing them:
+5. Set `notes-api.bur.gy` as a Cloudflare custom domain for the Worker.
+6. Store Worker secrets without committing them:
 
    ```sh
    npx wrangler secret put GOOGLE_CLIENT_ID
@@ -86,7 +83,7 @@ site resolves below it at:
    npx wrangler secret put SESSION_SECRET
    ```
 
-6. Deploy:
+7. Deploy:
 
    ```sh
    npm run worker:deploy

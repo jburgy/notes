@@ -1,5 +1,6 @@
 interface Env {
   NOTES_BUCKET: R2Bucket
+  NOTES_COORDINATOR: DurableObjectNamespace
   APP_ORIGIN: string
   ALLOWED_EMAIL: string
   GOOGLE_CLIENT_ID: string
@@ -52,9 +53,16 @@ export default {
       return withCors(new Response('Authentication required', { status: 401 }), cors)
     }
 
+    if (
+      url.pathname === '/lease' ||
+      url.pathname === '/lease/renew'
+    ) {
+      return withCors(await coordinate(request, env), cors)
+    }
+
     if (url.pathname === '/database') {
       if (request.method === 'GET') return downloadDatabase(request, env, cors)
-      if (request.method === 'PUT') return uploadDatabase(request, env, cors)
+      if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
     }
 
     return withCors(new Response('Not found', { status: 404 }), cors)
@@ -182,37 +190,9 @@ async function downloadDatabase(request: Request, env: Env, cors: Headers) {
   return new Response(object.body, { headers })
 }
 
-async function uploadDatabase(request: Request, env: Env, cors: Headers) {
-  const current = await env.NOTES_BUCKET.head('notes.sqlite3')
-  const expected = request.headers.get('If-Match')
-  if (
-    (current && current.httpEtag !== expected) ||
-    (!current && expected !== null)
-  ) {
-    return withCors(
-      new Response('Remote database changed; download it before overwriting', {
-        status: 409,
-      }),
-      cors,
-    )
-  }
-
-  const contentLength = Number(request.headers.get('Content-Length') ?? 0)
-  if (contentLength > 32 * 1024 * 1024) {
-    return withCors(new Response('Database is too large', { status: 413 }), cors)
-  }
-
-  const data = await request.arrayBuffer()
-  if (data.byteLength > 32 * 1024 * 1024) {
-    return withCors(new Response('Database is too large', { status: 413 }), cors)
-  }
-
-  const object = await env.NOTES_BUCKET.put('notes.sqlite3', data, {
-    httpMetadata: { contentType: 'application/x-sqlite3' },
-  })
-  const headers = new Headers(cors)
-  headers.set('ETag', object.httpEtag)
-  return new Response(null, { status: 204, headers })
+function coordinate(request: Request, env: Env) {
+  const id = env.NOTES_COORDINATOR.idFromName('notes')
+  return env.NOTES_COORDINATOR.get(id).fetch(request)
 }
 
 async function authenticatedEmail(request: Request, env: Env) {
@@ -278,7 +258,7 @@ function corsHeaders(env: Env, request: Request) {
     headers.set('Access-Control-Allow-Credentials', 'true')
     headers.set(
       'Access-Control-Allow-Headers',
-      'Content-Type, If-Match, If-None-Match',
+      'Content-Type, If-Match, If-None-Match, X-Notes-Client',
     )
     headers.set('Access-Control-Allow-Methods', 'GET, PUT, POST, OPTIONS')
     headers.set('Access-Control-Expose-Headers', 'ETag, Last-Modified')
@@ -288,8 +268,13 @@ function corsHeaders(env: Env, request: Request) {
 }
 
 function withCors(response: Response, cors: Headers) {
-  for (const [name, value] of cors) response.headers.set(name, value)
-  return response
+  const headers = new Headers(response.headers)
+  for (const [name, value] of cors) headers.set(name, value)
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
 }
 
 function readCookie(request: Request, name: string) {
@@ -350,4 +335,135 @@ function constantTimeEqual(left: string, right: string) {
       (left.charCodeAt(index) || 0) ^ (right.charCodeAt(index) || 0)
   }
   return difference === 0
+}
+
+interface LeaseRecord {
+  owner: string
+  expiresAt: number
+}
+
+export class NotesCoordinator {
+  private tail: Promise<unknown> = Promise.resolve()
+  private readonly state: DurableObjectState
+  private readonly env: Env
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.state = state
+    this.env = env
+  }
+
+  fetch(request: Request) {
+    return this.enqueue(() => this.handle(request))
+  }
+
+  private async handle(request: Request) {
+    const url = new URL(request.url)
+    const clientId = request.headers.get('X-Notes-Client')
+    if (!clientId) return new Response('Missing client identity', { status: 400 })
+
+    if (url.pathname === '/database' && request.method === 'PUT') {
+      return this.upload(request, clientId)
+    }
+    if (url.pathname === '/lease' && request.method === 'POST') {
+      return this.acquire(clientId)
+    }
+    if (url.pathname === '/lease/renew' && request.method === 'POST') {
+      return this.renew(clientId)
+    }
+    if (url.pathname === '/lease' && request.method === 'DELETE') {
+      return this.release(clientId)
+    }
+    return new Response('Not found', { status: 404 })
+  }
+
+  private async acquire(clientId: string) {
+    const lease = await this.state.storage.get<LeaseRecord>('lease')
+    const now = Date.now()
+    if (!lease || lease.expiresAt <= now || lease.owner === clientId) {
+      const next = {
+        owner: clientId,
+        expiresAt: now + 10 * 60_000,
+      }
+      await this.state.storage.put('lease', next)
+      return leaseJson(next, true)
+    }
+    return leaseJson(lease, false)
+  }
+
+  private async renew(clientId: string) {
+    const lease = await this.state.storage.get<LeaseRecord>('lease')
+    if (!lease || lease.owner !== clientId || lease.expiresAt <= Date.now()) {
+      return new Response('Write lease is no longer held by this client', {
+        status: 409,
+      })
+    }
+    const next = { ...lease, expiresAt: Date.now() + 10 * 60_000 }
+    await this.state.storage.put('lease', next)
+    return leaseJson(next, true)
+  }
+
+  private async release(clientId: string) {
+    const lease = await this.state.storage.get<LeaseRecord>('lease')
+    if (lease?.owner === clientId) await this.state.storage.delete('lease')
+    return leaseJson(
+      { owner: clientId, expiresAt: Date.now() },
+      false,
+    )
+  }
+
+  private async upload(request: Request, clientId: string) {
+    const lease = await this.state.storage.get<LeaseRecord>('lease')
+    if (!lease || lease.owner !== clientId || lease.expiresAt <= Date.now()) {
+      return new Response('Write lease is no longer held by this client', {
+        status: 423,
+      })
+    }
+
+    const contentLength = Number(request.headers.get('Content-Length') ?? 0)
+    if (contentLength > 32 * 1024 * 1024) {
+      return new Response('Database is too large', { status: 413 })
+    }
+    const data = await request.arrayBuffer()
+    if (data.byteLength > 32 * 1024 * 1024) {
+      return new Response('Database is too large', { status: 413 })
+    }
+
+    const conditions = new Headers()
+    const etag = request.headers.get('If-Match')
+    if (etag) {
+      conditions.set('If-Match', etag)
+    } else {
+      conditions.set('If-None-Match', '*')
+    }
+    const object = await this.env.NOTES_BUCKET.put('notes.sqlite3', data, {
+      httpMetadata: { contentType: 'application/x-sqlite3' },
+      onlyIf: conditions,
+    })
+    if (!object) {
+      return new Response('Remote database changed; reopen the cloud copy', {
+        status: 412,
+      })
+    }
+    return new Response(null, {
+      status: 204,
+      headers: { ETag: object.httpEtag },
+    })
+  }
+
+  private enqueue<T>(task: () => Promise<T>) {
+    const result = this.tail.then(task, task)
+    this.tail = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
+  }
+}
+
+function leaseJson(lease: LeaseRecord, acquired: boolean) {
+  return Response.json({
+    acquired,
+    owner: lease.owner,
+    expiresAt: new Date(lease.expiresAt).toISOString(),
+  })
 }

@@ -1,6 +1,11 @@
-import { Crepe } from '@milkdown/crepe'
-import '@milkdown/crepe/theme/classic.css'
-import { NotesDatabase, type Note, type NoteFormat } from './database'
+import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
+import { markdown } from '@codemirror/lang-markdown'
+import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language'
+import { Compartment, EditorState } from '@codemirror/state'
+import { drawSelection, EditorView, keymap } from '@codemirror/view'
+import DOMPurify from 'dompurify'
+import { marked } from 'marked'
+import { NotesDatabase, type Note } from './database'
 import { readLocalSnapshot, writeLocalSnapshot } from './opfs'
 import { SyncClient } from './sync'
 import './style.css'
@@ -18,7 +23,7 @@ app.innerHTML = `
       </div>
       <div class="sidebar-actions">
         <button id="new-note" class="primary">New note</button>
-        <button id="sync-now" class="icon-button" title="Sync now" aria-label="Sync now">
+        <button id="sync-now" class="icon-button" title="Open cloud copy" aria-label="Open cloud copy">
           <span aria-hidden="true">↻</span>
         </button>
       </div>
@@ -31,14 +36,13 @@ app.innerHTML = `
     <main>
       <header class="toolbar">
         <input id="title" aria-label="Note title" placeholder="Untitled note" autocomplete="off">
-        <select id="format" aria-label="Note format">
-          <option value="markdown">Markdown</option>
-          <option value="org">Org mode</option>
-        </select>
+        <span id="write-mode" class="mode-badge">Local</span>
         <button id="delete-note" class="danger-link">Delete</button>
       </header>
-      <div id="editor"></div>
-      <textarea id="org-editor" aria-label="Org mode note" spellcheck="true"></textarea>
+      <div class="document">
+        <section id="preview" class="preview" aria-label="Rendered Markdown"></section>
+        <section id="editor" class="source" aria-label="Markdown source"></section>
+      </div>
       <footer class="status-bar">
         <span id="save-status">Opening SQLite…</span>
         <span id="sync-status">Not signed in</span>
@@ -52,33 +56,39 @@ const syncButton = requiredButton('#sync-now')
 const deleteButton = requiredButton('#delete-note')
 const signInButton = requiredButton('#sign-in')
 const titleInput = requiredInput('#title')
-const formatInput = requiredSelect('#format')
 const list = requiredElement<HTMLElement>('#note-list')
 const editorRoot = requiredElement<HTMLElement>('#editor')
-const orgEditor = requiredElement<HTMLTextAreaElement>('#org-editor')
+const preview = requiredElement<HTMLElement>('#preview')
 const saveStatus = requiredElement<HTMLElement>('#save-status')
 const syncStatus = requiredElement<HTMLElement>('#sync-status')
 const identity = requiredElement<HTMLElement>('#identity')
+const writeMode = requiredElement<HTMLElement>('#write-mode')
 
-let editor: Crepe | undefined
+const readOnly = new Compartment()
+let editor: EditorView | undefined
 let database: NotesDatabase
 let activeNote: Note
 let saveTimer: number | undefined
+let previewTimer: number | undefined
+let uploadTimer: number | undefined
 let remoteEtag: string | undefined
+let cloudMode: 'local' | 'read-only' | 'read-write' = 'local'
 let dirty = false
+let cloudDirty = false
 let saving = false
+const clientId = getClientId()
 
 async function start() {
   try {
     const snapshot = await readLocalSnapshot()
     database = await NotesDatabase.open(snapshot)
     const notes = database.list()
-    activeNote = notes[0] ?? database.create('Getting started', 'markdown', welcomeText)
+    activeNote = notes[0] ?? database.create('Getting started', welcomeText)
     await persist()
     renderNotes()
     await openNote(activeNote.id)
     await refreshIdentity()
-    window.setInterval(syncNow, 60_000)
+    window.setInterval(renewLease, 60_000)
     saveStatus.textContent = `Saved in OPFS · SQLite ${database.version}`
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -99,38 +109,37 @@ async function openNote(id: string) {
 
   activeNote = note
   titleInput.value = note.title
-  formatInput.value = note.format
   await mountEditor(note)
   renderNotes()
 }
 
 async function mountEditor(note: Note) {
-  await editor?.destroy()
+  editor?.destroy()
   editor = undefined
   editorRoot.replaceChildren()
-  editorRoot.hidden = note.format === 'org'
-  orgEditor.hidden = note.format !== 'org'
+  await renderMarkdown(note.content)
 
-  if (note.format === 'org') {
-    orgEditor.value = note.content
-    return
-  }
-
-  editor = new Crepe({
-    root: editorRoot,
-    defaultValue: note.content,
-    features: {
-      [Crepe.Feature.AI]: false,
-    },
+  editor = new EditorView({
+    parent: editorRoot,
+    state: EditorState.create({
+      doc: note.content,
+      extensions: [
+        markdown(),
+        history(),
+        drawSelection(),
+        EditorView.lineWrapping,
+        syntaxHighlighting(defaultHighlightStyle),
+        keymap.of([...defaultKeymap, ...historyKeymap]),
+        readOnly.of(EditorState.readOnly.of(cloudMode === 'read-only')),
+        EditorView.updateListener.of((update) => {
+          if (!update.docChanged) return
+          activeNote.content = update.state.doc.toString()
+          scheduleSave()
+          schedulePreview(activeNote.content)
+        }),
+      ],
+    }),
   })
-  editor.on((listener) => {
-    listener.markdownUpdated((_context, markdown) => {
-      if (markdown === note.content) return
-      activeNote.content = markdown
-      scheduleSave()
-    })
-  })
-  await editor.create()
 }
 
 function renderNotes() {
@@ -141,7 +150,7 @@ function renderNotes() {
       button.dataset.noteId = note.id
       button.innerHTML = `
         <strong>${escapeHtml(note.title || 'Untitled note')}</strong>
-        <span>${note.format === 'org' ? 'ORG' : 'MD'} · ${formatDate(note.updatedAt)}</span>
+        <span>MD · ${formatDate(note.updatedAt)}</span>
       `
       button.addEventListener('click', () => void openNote(note.id))
       return button
@@ -151,6 +160,7 @@ function renderNotes() {
 
 function scheduleSave() {
   dirty = true
+  if (cloudMode === 'read-write') cloudDirty = true
   saveStatus.textContent = 'Unsaved changes'
   window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => void save(), 500)
@@ -168,6 +178,7 @@ async function save() {
     dirty = false
     saveStatus.textContent = 'Saved in OPFS'
     renderNotes()
+    scheduleCloudUpload()
   } catch (error) {
     saveStatus.textContent = `Save failed: ${messageOf(error)}`
     throw error
@@ -181,10 +192,39 @@ async function persist() {
   await writeLocalSnapshot(database.export())
 }
 
+function schedulePreview(markdownText: string) {
+  window.clearTimeout(previewTimer)
+  previewTimer = window.setTimeout(() => void renderMarkdown(markdownText), 350)
+}
+
+async function renderMarkdown(markdownText: string) {
+  const rendered = await marked.parse(markdownText, { async: true })
+  preview.innerHTML = DOMPurify.sanitize(rendered)
+}
+
+function scheduleCloudUpload() {
+  if (cloudMode !== 'read-write' || !cloudDirty) return
+  window.clearTimeout(uploadTimer)
+  uploadTimer = window.setTimeout(() => void uploadCloud(), 2_000)
+}
+
+async function uploadCloud() {
+  if (cloudMode !== 'read-write' || !cloudDirty || saving) return
+  syncStatus.textContent = 'Uploading…'
+  try {
+    const uploaded = await sync.upload(database.export(), remoteEtag, clientId)
+    remoteEtag = uploaded.etag
+    cloudDirty = false
+    syncStatus.textContent = `Cloud saved ${formatTime(new Date())}`
+  } catch (error) {
+    syncStatus.textContent = `Upload failed: ${messageOf(error)}`
+  }
+}
+
 async function syncNow() {
   if (saving) return
   if (dirty) await save()
-  syncStatus.textContent = 'Syncing…'
+  syncStatus.textContent = 'Opening cloud copy…'
 
   try {
     const session = await sync.session()
@@ -194,31 +234,41 @@ async function syncNow() {
       return
     }
 
-    const remote = await sync.download(remoteEtag)
-    if (remote.status === 'not-modified') {
-      remoteEtag = remoteEtag ?? remote.etag
-    } else if (remote.status === 'missing') {
-      remoteEtag = undefined
-    } else if (remote.etag !== remoteEtag) {
-      if (await confirmRemoteReplacement(remote.updatedAt)) {
-        await saveRemoteConflictSnapshot()
-        const replacement = await NotesDatabase.open(remote.data)
-        database.close()
-        database = replacement
-        remoteEtag = remote.etag
-        activeNote = database.list()[0] ?? database.create('New note')
-        await persist()
-        renderNotes()
-        await openNote(activeNote.id)
-      } else {
-        syncStatus.textContent = 'Sync cancelled; local copy retained'
+    const lease = await sync.acquire(clientId)
+    cloudMode = lease.acquired ? 'read-write' : 'read-only'
+    setEditorMode()
+
+    const remote = await sync.download()
+    if (remote.status === 'ok') {
+      if (
+        !window.confirm(
+          `Open the cloud copy from ${formatTime(new Date(remote.updatedAt ?? Date.now()))}? Local changes will be preserved as an OPFS backup.`,
+        )
+      ) {
+        await sync.release(clientId)
+        cloudMode = 'local'
+        setEditorMode()
+        syncStatus.textContent = 'Cloud open cancelled'
         return
       }
+      await saveRemoteConflictSnapshot()
+      const replacement = await NotesDatabase.open(remote.data)
+      database.close()
+      database = replacement
+      remoteEtag = remote.etag
+      activeNote = database.list()[0] ?? database.create('New note')
+      await persist()
+      renderNotes()
+      await openNote(activeNote.id)
+    } else if (remote.status === 'missing' && lease.acquired) {
+      remoteEtag = undefined
+      cloudDirty = true
+      await uploadCloud()
     }
 
-    const uploaded = await sync.upload(database.export(), remoteEtag)
-    remoteEtag = uploaded.etag
-    syncStatus.textContent = `Synced ${formatTime(new Date())}`
+    syncStatus.textContent = lease.acquired
+      ? `Read/write until ${formatTime(new Date(lease.expiresAt))}`
+      : `Read-only; another device holds the write lease until ${formatTime(new Date(lease.expiresAt))}`
   } catch (error) {
     syncStatus.textContent = `Sync failed: ${messageOf(error)}`
   }
@@ -232,6 +282,37 @@ async function refreshIdentity() {
   } catch {
     identity.textContent = 'Sync unavailable'
   }
+}
+
+async function renewLease() {
+  if (cloudMode !== 'read-write') return
+  try {
+    const lease = await sync.renew(clientId)
+    if (lease.acquired && cloudMode !== 'read-write') {
+      cloudMode = 'read-write'
+      setEditorMode()
+    }
+    syncStatus.textContent = lease.acquired
+      ? `Read/write until ${formatTime(new Date(lease.expiresAt))}`
+      : `Read-only; write lease renewed by another device`
+    if (cloudDirty) await uploadCloud()
+  } catch (error) {
+    cloudMode = 'read-only'
+    setEditorMode()
+    syncStatus.textContent = `Lease lost: ${messageOf(error)}`
+  }
+}
+
+function setEditorMode() {
+  editor?.dispatch({
+    effects: readOnly.reconfigure(EditorState.readOnly.of(cloudMode === 'read-only')),
+  })
+  writeMode.textContent =
+    cloudMode === 'local' ? 'Local' : cloudMode === 'read-write' ? 'Read/write' : 'Read only'
+  writeMode.dataset.mode = cloudMode
+  titleInput.readOnly = cloudMode === 'read-only'
+  newButton.disabled = cloudMode === 'read-only'
+  deleteButton.disabled = cloudMode === 'read-only'
 }
 
 function signIn() {
@@ -270,24 +351,20 @@ titleInput.addEventListener('input', () => {
   scheduleSave()
 })
 
-formatInput.addEventListener('change', async () => {
-  if (dirty) await save()
-  activeNote.format = formatInput.value as NoteFormat
-  database.update(activeNote)
-  dirty = true
-  await save()
-  await mountEditor(activeNote)
-})
-
-orgEditor.addEventListener('input', () => {
-  activeNote.content = orgEditor.value
-  scheduleSave()
-})
-
 syncButton.addEventListener('click', () => void syncNow())
 signInButton.addEventListener('click', async () => {
   const session = await sync.session()
   if (session) {
+    if (cloudDirty) {
+      await uploadCloud()
+      if (cloudDirty) {
+        syncStatus.textContent = 'Resolve the cloud upload before signing out'
+        return
+      }
+    }
+    if (cloudMode !== 'local') await sync.release(clientId)
+    cloudMode = 'local'
+    setEditorMode()
     await sync.logout()
     await refreshIdentity()
   } else {
@@ -312,21 +389,8 @@ function requiredInput(selector: string) {
   return requiredElement<HTMLInputElement>(selector)
 }
 
-function requiredSelect(selector: string) {
-  return requiredElement<HTMLSelectElement>(selector)
-}
-
 function requiredButton(selector: string) {
   return requiredElement<HTMLButtonElement>(selector)
-}
-
-function confirmRemoteReplacement(updatedAt?: string) {
-  const timestamp = updatedAt ? ` from ${formatTime(new Date(updatedAt))}` : ''
-  return Promise.resolve(
-    window.confirm(
-      `A newer remote database${timestamp} is available. Load it and keep this device’s current database as a conflict backup?`,
-    ),
-  )
 }
 
 function escapeHtml(value: string) {
@@ -353,12 +417,21 @@ function messageOf(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
+function getClientId() {
+  const key = 'notes-client-id'
+  let id = sessionStorage.getItem(key)
+  if (!id) {
+    id = crypto.randomUUID()
+    sessionStorage.setItem(key, id)
+  }
+  return id
+}
+
 const welcomeText = `# Welcome to Notes
 
 Your notes live in a real SQLite database stored in the browser's origin-private file system (OPFS).
 
-- Write Markdown with the rich-text editor.
-- Switch a note to Org mode for Org-style source editing.
+- Write Markdown on the right and see a debounced rendered preview on the left.
 - Sign in with your allowlisted Google account to synchronize the database with Cloudflare R2.
 
 Changes are saved locally every half second. Remote synchronization is deliberately explicit when a newer snapshot is found, so a whole-database overwrite cannot silently discard work.

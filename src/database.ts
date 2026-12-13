@@ -4,12 +4,9 @@ import sqlite3InitModule, {
   type SqlValue,
 } from '@sqlite.org/sqlite-wasm'
 
-export type NoteFormat = 'markdown' | 'org'
-
 export interface Note {
   id: string
   title: string
-  format: NoteFormat
   content: string
   createdAt: string
   updatedAt: string
@@ -56,7 +53,7 @@ export class NotesDatabase {
   list(): Note[] {
     return this.connection
       .selectObjects(
-        `SELECT id, title, format, content, created_at, updated_at
+        `SELECT id, title, content, created_at, updated_at
          FROM notes
          ORDER BY updated_at DESC`,
       )
@@ -65,7 +62,7 @@ export class NotesDatabase {
 
   get(id: string): Note | undefined {
     const row = this.connection.selectObject(
-      `SELECT id, title, format, content, created_at, updated_at
+      `SELECT id, title, content, created_at, updated_at
        FROM notes
        WHERE id = ?`,
       [id],
@@ -73,23 +70,21 @@ export class NotesDatabase {
     return row ? toNote(row) : undefined
   }
 
-  create(title: string, format: NoteFormat = 'markdown', content = '') {
+  create(title: string, content = '') {
     const now = new Date().toISOString()
     const note: Note = {
       id: crypto.randomUUID(),
       title,
-      format,
       content,
       createdAt: now,
       updatedAt: now,
     }
     this.connection.exec({
-      sql: `INSERT INTO notes (id, title, format, content, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO notes (id, title, content, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)`,
       bind: [
         note.id,
         note.title,
-        note.format,
         note.content,
         note.createdAt,
         note.updatedAt,
@@ -102,9 +97,9 @@ export class NotesDatabase {
     note.updatedAt = new Date().toISOString()
     this.connection.exec({
       sql: `UPDATE notes
-            SET title = ?, format = ?, content = ?, updated_at = ?
+            SET title = ?, content = ?, updated_at = ?
             WHERE id = ?`,
-      bind: [note.title, note.format, note.content, note.updatedAt, note.id],
+      bind: [note.title, note.content, note.updatedAt, note.id],
     })
   }
 
@@ -125,13 +120,36 @@ export class NotesDatabase {
       CREATE TABLE IF NOT EXISTS notes (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL DEFAULT '',
-        format TEXT NOT NULL CHECK (format IN ('markdown', 'org')),
         content TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-      PRAGMA user_version = 1;
     `)
+
+    const hasFormat = this.connection.selectValue(
+      "SELECT count(*) FROM pragma_table_info('notes') WHERE name = 'format'",
+    )
+    if (hasFormat) {
+      this.connection.exec(`
+        BEGIN;
+        CREATE TABLE notes_v2 (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO notes_v2 (id, title, content, created_at, updated_at)
+          SELECT id, title, content, created_at, updated_at FROM notes;
+        DROP TABLE notes;
+        ALTER TABLE notes_v2 RENAME TO notes;
+        PRAGMA user_version = 2;
+        COMMIT;
+      `)
+      return
+    }
+
+    this.connection.exec('PRAGMA user_version = 2')
   }
 }
 
@@ -146,7 +164,6 @@ function toNote(row: Record<string, SqlValue>): Note {
   return {
     id: text(row.id),
     title: text(row.title),
-    format: row.format === 'org' ? 'org' : 'markdown',
     content: text(row.content),
     createdAt: text(row.created_at),
     updatedAt: text(row.updated_at),

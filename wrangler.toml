@@ -11,5 +11,13 @@ OAUTH_CALLBACK_URL = "https://notes-api.bur.gy/auth/callback"
 binding = "NOTES_BUCKET"
 bucket_name = "burgy-notes"
 
+[[durable_objects.bindings]]
+name = "NOTES_COORDINATOR"
+class_name = "NotesCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NotesCoordinator"]
+
 [observability]
 enabled = true
