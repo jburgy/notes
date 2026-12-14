@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "check": "tsc && tsc -p worker/tsconfig.json && vite build && wrangler deploy --dry-run",
+    "check": "npm test && tsc && tsc -p worker/tsconfig.json && vite build && wrangler deploy --dry-run",
     "build": "tsc && vite build",
+    "test": "vitest run",
     "preview": "vite preview",
     "worker:dev": "wrangler dev",
     "worker:deploy": "wrangler deploy"
@@ -15,6 +16,7 @@
     "@cloudflare/workers-types": "^5.20261128.1",
     "typescript": "~7.0.2",
     "vite": "^8.4.0",
+    "vitest": "^5.1.2",
     "wrangler": "^4.169.0"
   },
   "dependencies": {

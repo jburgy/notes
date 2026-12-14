@@ -87,7 +87,7 @@ export class SyncClient {
       },
       body: data as BodyInit,
     })
-    if (response.status === 409) {
+    if (response.status === 409 || response.status === 412) {
       throw new Error('The database changed on another device; reload before retrying')
     }
     if (!response.ok) throw await responseError(response)

@@ -29,6 +29,9 @@ export default {
       return completeOAuth(request, env)
     }
     if (url.pathname === '/auth/logout' && request.method === 'POST') {
+      if (request.headers.get('Origin') !== env.APP_ORIGIN) {
+        return new Response('Forbidden', { status: 403 })
+      }
       return withCors(
         new Response(null, {
           status: 204,
@@ -260,7 +263,7 @@ function corsHeaders(env: Env, request: Request) {
       'Access-Control-Allow-Headers',
       'Content-Type, If-Match, If-None-Match, X-Notes-Client',
     )
-    headers.set('Access-Control-Allow-Methods', 'GET, PUT, POST, OPTIONS')
+    headers.set('Access-Control-Allow-Methods', 'GET, PUT, POST, DELETE, OPTIONS')
     headers.set('Access-Control-Expose-Headers', 'ETag, Last-Modified')
     headers.set('Vary', 'Origin')
   }

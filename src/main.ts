@@ -7,6 +7,7 @@ import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { NotesDatabase, type Note } from './database'
 import { readLocalSnapshot, writeLocalSnapshot } from './opfs'
+import { Revisions } from './revisions'
 import { SyncClient } from './sync'
 import './style.css'
 
@@ -72,11 +73,11 @@ let activeNote: Note
 let saveTimer: number | undefined
 let previewTimer: number | undefined
 let uploadTimer: number | undefined
+let cloudUploading = false
 let remoteEtag: string | undefined
 let cloudMode: 'local' | 'read-only' | 'read-write' = 'local'
-let dirty = false
-let cloudDirty = false
 let saving = false
+const revisions = new Revisions()
 const clientId = getClientId()
 
 async function start() {
@@ -99,7 +100,7 @@ async function start() {
 }
 
 async function openNote(id: string) {
-  if (dirty) {
+  if (revisions.localDirty) {
     await save()
   }
 
@@ -160,32 +161,40 @@ function renderNotes() {
 }
 
 function scheduleSave() {
-  dirty = true
-  if (cloudMode === 'read-write') cloudDirty = true
+  revisions.changed()
   saveStatus.textContent = 'Unsaved changes'
   window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => void save(), 500)
 }
 
 async function save() {
-  if (saving || !dirty) return
+  if (saving) return
+  if (!revisions.localDirty) {
+    scheduleCloudUpload()
+    return
+  }
   saving = true
   syncButton.disabled = true
   saveStatus.textContent = 'Saving…'
+  const revision = revisions.current
 
   try {
     database.update(activeNote)
     await persist()
-    dirty = false
+    revisions.savedLocal(revision)
     saveStatus.textContent = 'Saved in OPFS'
     renderNotes()
-    scheduleCloudUpload()
   } catch (error) {
     saveStatus.textContent = `Save failed: ${messageOf(error)}`
     throw error
   } finally {
     saving = false
     syncButton.disabled = false
+  }
+  if (revisions.localDirty) {
+    await save()
+  } else {
+    scheduleCloudUpload()
   }
 }
 
@@ -204,27 +213,47 @@ async function renderMarkdown(markdownText: string) {
 }
 
 function scheduleCloudUpload() {
-  if (cloudMode !== 'read-write' || !cloudDirty) return
+  if (
+    cloudMode !== 'read-write' ||
+    !revisions.cloudDirty ||
+    revisions.localDirty ||
+    saving
+  ) return
   window.clearTimeout(uploadTimer)
   uploadTimer = window.setTimeout(() => void uploadCloud(), 2_000)
 }
 
 async function uploadCloud() {
-  if (cloudMode !== 'read-write' || !cloudDirty || saving) return
+  if (
+    cloudMode !== 'read-write' ||
+    !revisions.cloudDirty ||
+    revisions.localDirty ||
+    saving ||
+    cloudUploading
+  ) return
+  cloudUploading = true
   syncStatus.textContent = 'Uploading…'
+  const revision = revisions.current
+  let uploadCompleted = false
   try {
-    const uploaded = await sync.upload(database.export(), remoteEtag, clientId)
-    remoteEtag = uploaded.etag
-    cloudDirty = false
+    const result = await sync.upload(database.export(), remoteEtag, clientId)
+    remoteEtag = result.etag
+    revisions.savedCloud(revision)
     syncStatus.textContent = `Cloud saved ${formatTime(new Date())}`
+    uploadCompleted = true
   } catch (error) {
     syncStatus.textContent = `Upload failed: ${messageOf(error)}`
+  } finally {
+    cloudUploading = false
+  }
+  if (uploadCompleted && revisions.cloudDirty) {
+    scheduleCloudUpload()
   }
 }
 
 async function syncNow() {
   if (saving) return
-  if (dirty) await save()
+  if (revisions.localDirty) await save()
   syncStatus.textContent = 'Opening cloud copy…'
 
   try {
@@ -241,6 +270,7 @@ async function syncNow() {
 
     const remote = await sync.download()
     let cloudMatchedLocal = false
+    let remoteNeedsUpload = false
     if (remote.status === 'ok') {
       const local = database.export()
       cloudMatchedLocal = bytesEqual(local, remote.data)
@@ -260,15 +290,28 @@ async function syncNow() {
         const replacement = await NotesDatabase.open(remote.data)
         database.close()
         database = replacement
-        activeNote = database.list()[0] ?? database.create('New note')
+        const nextNote = database.list()[0]
+        if (nextNote) {
+          activeNote = nextNote
+        } else {
+          activeNote = database.create('New note')
+          revisions.changed()
+          remoteNeedsUpload = true
+        }
         await persist()
+        revisions.savedLocal(revisions.current)
         renderNotes()
         await openNote(activeNote.id)
       }
       remoteEtag = remote.etag
+      if (remoteNeedsUpload) {
+        scheduleCloudUpload()
+      } else {
+        revisions.cloudMatches()
+      }
     } else if (remote.status === 'missing' && lease.acquired) {
       remoteEtag = undefined
-      cloudDirty = true
+      revisions.cloudMissing()
       await uploadCloud()
     }
 
@@ -301,7 +344,7 @@ async function renewLease() {
     syncStatus.textContent = lease.acquired
       ? `Read/write until ${formatTime(new Date(lease.expiresAt))}`
       : `Read-only; write lease renewed by another device`
-    if (cloudDirty) await uploadCloud()
+    if (revisions.cloudDirty) await uploadCloud()
   } catch (error) {
     cloudMode = 'read-only'
     setEditorMode()
@@ -336,9 +379,10 @@ async function saveRemoteConflictSnapshot(data: Uint8Array) {
 }
 
 newButton.addEventListener('click', async () => {
-  if (dirty) await save()
+  if (revisions.localDirty) await save()
   activeNote = database.create('New note')
-  await persist()
+  revisions.changed()
+  await save()
   renderNotes()
   await openNote(activeNote.id)
   titleInput.focus()
@@ -350,8 +394,8 @@ deleteButton.addEventListener('click', async () => {
   database.remove(activeNote.id)
   const notes = database.list()
   activeNote = notes[0] ?? database.create('New note')
-  dirty = false
-  await persist()
+  revisions.changed()
+  await save()
   renderNotes()
   await openNote(activeNote.id)
 })
@@ -365,9 +409,9 @@ syncButton.addEventListener('click', () => void syncNow())
 signInButton.addEventListener('click', async () => {
   const session = await sync.session()
   if (session) {
-    if (cloudDirty) {
+    if (revisions.cloudDirty) {
       await uploadCloud()
-      if (cloudDirty) {
+      if (revisions.cloudDirty) {
         syncStatus.textContent = 'Resolve the cloud upload before signing out'
         return
       }
@@ -383,7 +427,7 @@ signInButton.addEventListener('click', async () => {
 })
 
 window.addEventListener('beforeunload', (event) => {
-  if (!dirty) return
+  if (!revisions.localDirty) return
   event.preventDefault()
 })
 

@@ -129,7 +129,12 @@ export class NotesDatabase {
     const hasFormat = this.connection.selectValue(
       "SELECT count(*) FROM pragma_table_info('notes') WHERE name = 'format'",
     )
-    if (hasFormat) {
+    const userVersion = this.connection.selectValue('PRAGMA user_version')
+    if (hasFormat || userVersion === 0 || userVersion === 1) {
+      if (!hasFormat) {
+        this.connection.exec('PRAGMA user_version = 2')
+        return
+      }
       this.connection.exec(`
         BEGIN;
         CREATE TABLE notes_v2 (
@@ -148,8 +153,9 @@ export class NotesDatabase {
       `)
       return
     }
-
-    this.connection.exec('PRAGMA user_version = 2')
+    if (userVersion !== 2) {
+      throw new Error(`Unsupported notes database version: ${userVersion}`)
+    }
   }
 }
 
