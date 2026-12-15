@@ -60,6 +60,22 @@ export class NotesDatabase {
       .map(toNote)
   }
 
+  search(query: string): Note[] {
+    const match = searchExpression(query)
+    if (!match) return this.list()
+
+    return this.connection
+      .selectObjects(
+        `SELECT notes.id, notes.title, notes.content, notes.created_at, notes.updated_at
+         FROM notes_fts
+         JOIN notes ON notes.rowid = notes_fts.rowid
+         WHERE notes_fts MATCH ?
+         ORDER BY bm25(notes_fts), notes.updated_at DESC`,
+        [match],
+      )
+      .map(toNote)
+  }
+
   get(id: string): Note | undefined {
     const row = this.connection.selectObject(
       `SELECT id, title, content, created_at, updated_at
@@ -130,11 +146,7 @@ export class NotesDatabase {
       "SELECT count(*) FROM pragma_table_info('notes') WHERE name = 'format'",
     )
     const userVersion = this.connection.selectValue('PRAGMA user_version')
-    if (hasFormat || userVersion === 0 || userVersion === 1) {
-      if (!hasFormat) {
-        this.connection.exec('PRAGMA user_version = 2')
-        return
-      }
+    if (hasFormat) {
       this.connection.exec(`
         BEGIN;
         CREATE TABLE notes_v2 (
@@ -148,13 +160,40 @@ export class NotesDatabase {
           SELECT id, title, content, created_at, updated_at FROM notes;
         DROP TABLE notes;
         ALTER TABLE notes_v2 RENAME TO notes;
-        PRAGMA user_version = 2;
         COMMIT;
       `)
-      return
     }
-    if (userVersion !== 2) {
+    const migratedVersion = this.connection.selectValue('PRAGMA user_version')
+    if (typeof migratedVersion !== 'number' || migratedVersion > 3) {
       throw new Error(`Unsupported notes database version: ${userVersion}`)
+    }
+    if (migratedVersion < 3) {
+      this.connection.exec(`
+        BEGIN;
+        CREATE VIRTUAL TABLE notes_fts USING fts5(
+          title,
+          content,
+          content = 'notes',
+          content_rowid = 'rowid'
+        );
+        CREATE TRIGGER notes_fts_after_insert AFTER INSERT ON notes BEGIN
+          INSERT INTO notes_fts(rowid, title, content)
+          VALUES (new.rowid, new.title, new.content);
+        END;
+        CREATE TRIGGER notes_fts_after_delete AFTER DELETE ON notes BEGIN
+          INSERT INTO notes_fts(notes_fts, rowid, title, content)
+          VALUES ('delete', old.rowid, old.title, old.content);
+        END;
+        CREATE TRIGGER notes_fts_after_update AFTER UPDATE ON notes BEGIN
+          INSERT INTO notes_fts(notes_fts, rowid, title, content)
+          VALUES ('delete', old.rowid, old.title, old.content);
+          INSERT INTO notes_fts(rowid, title, content)
+          VALUES (new.rowid, new.title, new.content);
+        END;
+        INSERT INTO notes_fts(notes_fts) VALUES ('rebuild');
+        PRAGMA user_version = 3;
+        COMMIT;
+      `)
     }
   }
 }
@@ -179,4 +218,13 @@ function toNote(row: Record<string, SqlValue>): Note {
 function text(value: SqlValue) {
   if (typeof value !== 'string') throw new Error('Invalid SQLite text value')
   return value
+}
+
+function searchExpression(query: string) {
+  return query
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((term) => `"${term.replaceAll('"', '""')}"*`)
+    .join(' AND ')
 }

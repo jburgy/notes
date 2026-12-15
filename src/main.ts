@@ -29,6 +29,7 @@ app.innerHTML = `
           <span aria-hidden="true">↻</span>
         </button>
       </div>
+      <input id="search" type="search" aria-label="Search notes" placeholder="Search notes">
       <nav id="note-list" aria-label="Notes"></nav>
       <div class="sidebar-footer">
         <button id="sign-in">Sign in with Google</button>
@@ -58,6 +59,7 @@ const syncButton = requiredButton('#sync-now')
 const deleteButton = requiredButton('#delete-note')
 const signInButton = requiredButton('#sign-in')
 const titleInput = requiredInput('#title')
+const searchInput = requiredInput('#search')
 const list = requiredElement<HTMLElement>('#note-list')
 const editorRoot = requiredElement<HTMLElement>('#editor')
 const preview = requiredElement<HTMLElement>('#preview')
@@ -145,8 +147,9 @@ async function mountEditor(note: Note) {
 }
 
 function renderNotes() {
+  const notes = database.search(searchInput.value)
   list.replaceChildren(
-    ...database.list().map((note) => {
+    ...notes.map((note) => {
       const button = document.createElement('button')
       button.className = `note-item${note.id === activeNote.id ? ' active' : ''}`
       button.dataset.noteId = note.id
@@ -295,6 +298,7 @@ async function syncNow() {
           activeNote = nextNote
         } else {
           activeNote = database.create('New note')
+          searchInput.value = ''
           revisions.changed()
           remoteNeedsUpload = true
         }
@@ -404,6 +408,8 @@ titleInput.addEventListener('input', () => {
   activeNote.title = titleInput.value
   scheduleSave()
 })
+
+searchInput.addEventListener('input', renderNotes)
 
 syncButton.addEventListener('click', () => void syncNow())
 signInButton.addEventListener('click', async () => {

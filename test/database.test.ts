@@ -14,4 +14,39 @@ describe('NotesDatabase', () => {
 
     expect(reopened).toEqual(snapshot)
   })
+
+  it('finds words in note titles and Markdown content', async () => {
+    const database = await NotesDatabase.open()
+    database.create('Cooking', '# Dinner\n\nFresh basil pesto')
+    database.create('Work', 'Prepare the launch checklist')
+
+    expect(database.search('basil').map((note) => note.title)).toEqual(['Cooking'])
+    expect(database.search('launch').map((note) => note.title)).toEqual(['Work'])
+    expect(database.search('cook').map((note) => note.title)).toEqual(['Cooking'])
+    expect(database.search('missing')).toEqual([])
+    database.close()
+  })
+
+  it('keeps full-text results current after update and delete', async () => {
+    const database = await NotesDatabase.open()
+    const note = database.create('Draft', 'old phrase')
+    note.content = 'replacement wording'
+    database.update(note)
+
+    expect(database.search('old')).toEqual([])
+    expect(database.search('replacement').map((item) => item.id)).toEqual([note.id])
+
+    database.remove(note.id)
+    expect(database.search('replacement')).toEqual([])
+    database.close()
+  })
+
+  it('treats punctuation in search text as literal input', async () => {
+    const database = await NotesDatabase.open()
+    database.create('Punctuation', 'Use C++ and "quoted" words')
+
+    expect(database.search('C++').map((note) => note.title)).toEqual(['Punctuation'])
+    expect(database.search('quoted').map((note) => note.title)).toEqual(['Punctuation'])
+    database.close()
+  })
 })

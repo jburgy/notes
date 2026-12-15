@@ -49,7 +49,10 @@ SQLite is the document format because:
 - a versioned file can outlive this application.
 
 The schema version is stored with `PRAGMA user_version`. The current version is
-2.
+3. Version 3 adds an FTS5 external-content index named `notes_fts`.
+
+SQLite triggers keep the search index current when a note is inserted, updated,
+or deleted. Search terms use prefix matching, so `cook` finds `cooking`.
 
 ### Important limitation
 
