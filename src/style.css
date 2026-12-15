@@ -74,7 +74,23 @@ button:disabled {
 .sidebar-actions {
   display: flex;
   gap: 8px;
-  padding-bottom: 16px;
+  padding-bottom: 8px;
+}
+
+#search {
+  width: 100%;
+  border: 1px solid #c9c2b2;
+  border-radius: 8px;
+  outline: 0;
+  margin-bottom: 12px;
+  padding: 9px 10px;
+  color: #1d2329;
+  background: rgb(255 255 255 / 62%);
+}
+
+#search:focus {
+  border-color: #6b806f;
+  box-shadow: 0 0 0 3px rgb(75 139 95 / 12%);
 }
 
 .primary {

@@ -16,6 +16,8 @@ storage, editor, and synchronization decisions.
   [application file format guidance](https://www.sqlite.org/appfileformat.html).
 - **Markdown editing:** a two-column view combines a CodeMirror source editor
   with a rendered preview. Preview updates are debounced and sanitized.
+- **Search:** SQLite FTS5 indexes note titles and Markdown content for the
+  sidebar search box.
 - **Client storage:** the browser OPFS API stores a serialized SQLite file.
   This intentionally avoids SQLite's SharedArrayBuffer-backed OPFS VFS because
   GitHub Pages cannot set the required `Cross-Origin-Opener-Policy` and
