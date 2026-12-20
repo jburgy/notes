@@ -30,9 +30,13 @@ storage, editor, and synchronization decisions.
   on the Worker.
 - **Single writer:** a Durable Object grants one ten-minute, renewable write
   lease. Other devices can open the cloud database read-only.
-- **Safe upload:** complete database snapshots use ETag preconditions, and the
-  Durable Object validates the lease as it writes to R2.
-- **Safe cloud open:** byte-identical cloud and local databases reuse the
+- **Safe upload:** each revision uploads one immutable SQLite patchset, then
+  advances a small ETag-protected head object. The Durable Object validates the
+  lease for both writes.
+- **Revision viewing:** each synchronized revision is available from the
+  toolbar as a read-only historical note. The output-only button hides the
+  Markdown source without affecting the editor state.
+- **Safe cloud open:** logically identical cloud and local notes reuse the
   current OPFS file without a prompt or backup. A differing cloud copy prompts
   before replacement and preserves one recovery file named
   `notes-before-cloud.sqlite3`.
@@ -42,8 +46,12 @@ principally a server-side read/exploration product.
 
 ## Current synchronization model
 
-Synchronization uses **whole database snapshots**, intentionally. The first
-client to acquire the lease receives read/write access; later clients receive a
+Synchronization uploads one complete database on first use, then sends a
+small sequence of SQLite Session Extension patchsets instead of copying the
+database again. Other clients combine the bootstrap database and every patchset
+through the selected revision. Historical revisions are informational and
+read-only; they do not fork or alter the current cloud head. The first client
+to acquire the lease receives read/write access; later clients receive a
 read-only cloud copy. A write lease expires after ten minutes and the writer
 renews it every minute while the page is open.
 

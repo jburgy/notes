@@ -8,8 +8,9 @@ Simple working behavior is more valuable than an impressive architecture.
 
 ## The one-sentence design
 
-The browser edits a whole SQLite document locally and sends the whole document
-to Cloudflare R2 while one durable lease says this device is the only writer.
+The browser edits a whole SQLite document locally and appends small SQLite
+patchsets to revision history in Cloudflare R2 while one durable lease says
+this device is the only writer.
 
 ## Keep these properties
 
@@ -19,7 +20,7 @@ to Cloudflare R2 while one durable lease says this device is the only writer.
 - Another device cannot silently merge or overwrite an active writer.
 - Secrets remain in Cloudflare Worker secrets.
 - The app works locally before cloud sync is configured.
-- A cloud pull checks bytes before replacing anything locally.
+- A cloud pull compares note rows before replacing anything locally.
 
 ## 1. One SQLite file is the document
 
@@ -75,10 +76,10 @@ OPFS contains:
 
 The recovery copy is created only when:
 
-1. the R2 database differs byte-for-byte from the local database, and
+1. the cloud notes differ from the local notes, and
 2. the user confirms opening the cloud copy.
 
-If the bytes match, nothing is replaced and no backup is created.
+If the note rows match, nothing is replaced and no backup is created.
 
 Do not change the recovery file into timestamped files unless a visible
 retention and recovery UI is also added. Otherwise the origin slowly fills
@@ -125,21 +126,33 @@ format.
 Do not add persistent undo tables merely because SQLite can do it. Add them
 only if undo surviving page reload becomes a real requirement.
 
-## 5. Cloud sync moves one complete database
+## 5. Cloud sync moves one database, then patchsets
 
-Cloud synchronization intentionally sends the full `notes.sqlite3` file to
-R2. It does not merge individual notes or database rows.
+The first cloud upload stores the complete `notes.sqlite3` bootstrap database.
+Subsequent uploads use SQLite's Session Extension to write one immutable
+patchset containing only the rows changed since the previous synchronized
+revision, then advance a small head manifest. Clients reconstruct the current
+cloud copy by applying all retained patchsets in order after downloading the
+bootstrap database.
 
 The flow is:
 
 1. Save the active database to OPFS.
 2. Acquire or renew the write lease.
-3. Download or upload one complete SQLite file.
+3. Download the bootstrap database and revision history, or append a patchset
+   after the bootstrap database exists.
 4. Use the returned R2 ETag for conditional upload.
 5. Refuse a write if the ETag changed.
 
-The database is expected to stay small. Personal notes usually make a whole
-file transfer simpler and safer than a clever delta protocol.
+Patchsets omit old row values and therefore have less conflict detection than
+full changesets. This is safe for the current one-writer lease model: every
+patchset is applied in sequence to the immutable bootstrap database and a
+changed ETag makes the client reopen before writing.
+
+Historical notes are reconstructed on demand in a separate in-memory database
+and displayed read-only. Viewing an older revision never changes the active
+database or cloud head, so this requires no reverse changeset, fork, or
+fast-forward operation.
 
 ### Why not stream the SQLite WAL?
 
@@ -164,8 +177,8 @@ the matching SQLite database generation is the hard part.
 For this application, WAL streaming is roughly 9/10 complexity compared with
 5/10 for whole-file snapshots.
 
-Do not revisit raw WAL streaming unless actual measurements show the complete
-database is too expensive to upload regularly.
+The Session Extension records logical row changes without the locking,
+checkpoint, and generation-coupling work required by raw WAL streaming.
 
 ## 6. One writer uses an old-office check-out model
 
@@ -192,16 +205,22 @@ If read-only users become common and merging becomes a genuine requirement,
 design the sync protocol as a new feature. Do not casually bolt row merging onto
 whole-file checkout.
 
-## 7. R2 holds one object
+## 7. R2 holds a bootstrap database, patchsets, and a head
 
-R2 contains one durable object:
+R2 contains one bootstrap database, immutable numbered revision objects, and a
+small publication head:
 
 ```text
 burgy-notes/notes.sqlite3
+burgy-notes/notes-head.json
+burgy-notes/revisions/<generation>/<number>
+burgy-notes/notes.history.json    # legacy, read-only migration input
+burgy-notes/notes.patchset        # legacy, read-only migration input
 ```
 
 R2 is object storage, not a database lock service. The Durable Object provides
-coordination; R2 provides durable bytes.
+coordination; R2 provides durable bytes. A patchset written without its head
+being advanced is unreachable and harmless to retry.
 
 Uploads use conditional ETag behavior. A missing or changed precondition means
 the client must reopen the cloud copy rather than blindly overwrite it.
@@ -265,7 +284,7 @@ many condition branches, move it back toward these simple operations:
 - session;
 - acquire or renew lease;
 - download database;
-- upload database;
+- upload bootstrap database, one patchset, or a head manifest;
 - release lease.
 
 ## If future grug asks for more

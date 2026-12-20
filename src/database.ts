@@ -16,6 +16,7 @@ export class NotesDatabase {
   readonly version: string
   private readonly sqlite3: Sqlite3Static
   private readonly connection: Database
+  private session: number | undefined
 
   private constructor(sqlite3: Sqlite3Static, connection: Database) {
     this.sqlite3 = sqlite3
@@ -86,6 +87,32 @@ export class NotesDatabase {
     return row ? toNote(row) : undefined
   }
 
+  hasSameNotes(other: NotesDatabase) {
+    const ownRows = this.connection.selectObjects(
+      `SELECT id, title, content, created_at, updated_at
+       FROM notes
+       ORDER BY id`,
+    )
+    const otherRows = other.connection.selectObjects(
+      `SELECT id, title, content, created_at, updated_at
+       FROM notes
+       ORDER BY id`,
+    )
+    return (
+      ownRows.length === otherRows.length &&
+      ownRows.every((row, index) => {
+        const otherRow = otherRows[index]
+        return (
+          row.id === otherRow.id &&
+          row.title === otherRow.title &&
+          row.content === otherRow.content &&
+          row.created_at === otherRow.created_at &&
+          row.updated_at === otherRow.updated_at
+        )
+      })
+    )
+  }
+
   create(title: string, content = '') {
     const now = new Date().toISOString()
     const note: Note = {
@@ -127,8 +154,88 @@ export class NotesDatabase {
     return this.sqlite3.capi.sqlite3_js_db_export(requiredPointer(this.connection))
   }
 
+  startPatchset() {
+    this.stopPatchset()
+    const output = this.sqlite3.wasm.alloc(4)
+    try {
+      const result = this.sqlite3.capi.sqlite3session_create(
+        requiredPointer(this.connection),
+        'main',
+        output,
+      )
+      this.sqliteResult(result, 'start patchset session')
+      this.session = this.sqlite3.wasm.peek32(output)
+      const attached = this.sqlite3.capi.sqlite3session_attach(this.session, 'notes')
+      this.sqliteResult(attached, 'attach notes to patchset session')
+    } catch (error) {
+      this.stopPatchset()
+      throw error
+    } finally {
+      this.sqlite3.wasm.dealloc(output)
+    }
+  }
+
+  patchset() {
+    if (this.session === undefined) {
+      throw new Error('Patchset session is not active')
+    }
+
+    const sizeOutput = this.sqlite3.wasm.alloc(4)
+    const dataOutput = this.sqlite3.wasm.alloc(4)
+    try {
+      const result = this.sqlite3.capi.sqlite3session_patchset(
+        this.session,
+        sizeOutput,
+        dataOutput,
+      )
+      this.sqliteResult(result, 'create patchset')
+      const size = this.sqlite3.wasm.peek32(sizeOutput)
+      const data = this.sqlite3.wasm.peek32(dataOutput)
+      if (!data) return new Uint8Array()
+      try {
+        return new Uint8Array(this.sqlite3.wasm.heap8u().slice(data, data + size))
+      } finally {
+        this.sqlite3.capi.sqlite3_free(data)
+      }
+    } finally {
+      this.sqlite3.wasm.dealloc(sizeOutput)
+      this.sqlite3.wasm.dealloc(dataOutput)
+    }
+  }
+
+  applyPatchset(patchset: Uint8Array) {
+    if (!patchset.byteLength) return
+    const data = this.sqlite3.wasm.allocFromTypedArray(patchset)
+    try {
+      const result = this.sqlite3.capi.sqlite3changeset_apply(
+        requiredPointer(this.connection),
+        patchset.byteLength,
+        data,
+        0,
+        0,
+        0,
+      )
+      this.sqliteResult(result, 'apply patchset')
+    } finally {
+      this.sqlite3.wasm.dealloc(data)
+    }
+  }
+
   close() {
+    this.stopPatchset()
     this.connection.close()
+  }
+
+  private stopPatchset() {
+    if (this.session === undefined) return
+    this.sqlite3.capi.sqlite3session_delete(this.session)
+    this.session = undefined
+  }
+
+  private sqliteResult(result: number, action: string) {
+    if (result !== this.sqlite3.capi.SQLITE_OK) {
+      throw new Error(`Could not ${action} (error ${result})`)
+    }
   }
 
   private migrate() {

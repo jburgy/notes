@@ -67,6 +67,47 @@ export default {
       if (request.method === 'GET') return downloadDatabase(request, env, cors)
       if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
     }
+    if (url.pathname === '/patchset') {
+      if (request.method === 'GET') return downloadPatchset(request, env, cors)
+      if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
+    }
+    if (url.pathname === '/head') {
+      if (request.method === 'GET') {
+        return downloadObject(
+          request,
+          env,
+          cors,
+          'notes-head.json',
+          'application/json',
+          'Head not found',
+        )
+      }
+      if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
+    }
+    if (url.pathname === '/history' && request.method === 'GET') {
+      return downloadObject(
+        request,
+        env,
+        cors,
+        'notes.history.json',
+        'application/json',
+        'History not found',
+      )
+    }
+    const revision = revisionKey(url.pathname)
+    if (revision) {
+      if (request.method === 'GET') {
+        return downloadObject(
+          request,
+          env,
+          cors,
+          revision,
+          'application/x-sqlite3-patchset',
+          'Revision not found',
+        )
+      }
+      if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
+    }
 
     return withCors(new Response('Not found', { status: 404 }), cors)
   },
@@ -177,14 +218,43 @@ async function completeOAuth(request: Request, env: Env) {
 }
 
 async function downloadDatabase(request: Request, env: Env, cors: Headers) {
-  const object = await env.NOTES_BUCKET.get('notes.sqlite3')
-  if (!object) return withCors(new Response('Database not found', { status: 404 }), cors)
+  return downloadObject(
+    request,
+    env,
+    cors,
+    'notes.sqlite3',
+    'application/x-sqlite3',
+    'Database not found',
+  )
+}
+
+async function downloadPatchset(request: Request, env: Env, cors: Headers) {
+  return downloadObject(
+    request,
+    env,
+    cors,
+    'notes.patchset',
+    'application/x-sqlite3-patchset',
+    'Patchset not found',
+  )
+}
+
+async function downloadObject(
+  request: Request,
+  env: Env,
+  cors: Headers,
+  key: string,
+  contentType: string,
+  notFound: string,
+) {
+  const object = await env.NOTES_BUCKET.get(key)
+  if (!object) return withCors(new Response(notFound, { status: 404 }), cors)
 
   const etag = object.httpEtag
   const headers = new Headers(cors)
   headers.set('ETag', etag)
   headers.set('Last-Modified', object.uploaded.toUTCString())
-  headers.set('Content-Type', 'application/x-sqlite3')
+  headers.set('Content-Type', contentType)
   headers.set('Cache-Control', 'private, no-cache')
 
   if (request.headers.get('If-None-Match') === etag) {
@@ -365,7 +435,37 @@ export class NotesCoordinator {
     if (!clientId) return new Response('Missing client identity', { status: 400 })
 
     if (url.pathname === '/database' && request.method === 'PUT') {
-      return this.upload(request, clientId)
+      return this.upload(
+        request,
+        clientId,
+        'notes.sqlite3',
+        'application/x-sqlite3',
+      )
+    }
+    if (url.pathname === '/patchset' && request.method === 'PUT') {
+      return this.upload(
+        request,
+        clientId,
+        'notes.patchset',
+        'application/x-sqlite3-patchset',
+      )
+    }
+    if (url.pathname === '/head' && request.method === 'PUT') {
+      return this.upload(
+        request,
+        clientId,
+        'notes-head.json',
+        'application/json',
+      )
+    }
+    const revision = revisionKey(url.pathname)
+    if (revision && request.method === 'PUT') {
+      return this.upload(
+        request,
+        clientId,
+        revision,
+        'application/x-sqlite3-patchset',
+      )
     }
     if (url.pathname === '/lease' && request.method === 'POST') {
       return this.acquire(clientId)
@@ -414,7 +514,12 @@ export class NotesCoordinator {
     )
   }
 
-  private async upload(request: Request, clientId: string) {
+  private async upload(
+    request: Request,
+    clientId: string,
+    key: string,
+    contentType: string,
+  ) {
     const lease = await this.state.storage.get<LeaseRecord>('lease')
     if (!lease || lease.owner !== clientId || lease.expiresAt <= Date.now()) {
       return new Response('Write lease is no longer held by this client', {
@@ -438,8 +543,8 @@ export class NotesCoordinator {
     } else {
       conditions.set('If-None-Match', '*')
     }
-    const object = await this.env.NOTES_BUCKET.put('notes.sqlite3', data, {
-      httpMetadata: { contentType: 'application/x-sqlite3' },
+    const object = await this.env.NOTES_BUCKET.put(key, data, {
+      httpMetadata: { contentType },
       onlyIf: conditions,
     })
     if (!object) {
@@ -469,4 +574,9 @@ function leaseJson(lease: LeaseRecord, acquired: boolean) {
     owner: lease.owner,
     expiresAt: new Date(lease.expiresAt).toISOString(),
   })
+}
+
+function revisionKey(pathname: string) {
+  const match = /^\/revisions\/([0-9a-f-]{36})\/([1-9]\d*)$/.exec(pathname)
+  return match ? `revisions/${match[1]}/${match[2]}` : undefined
 }

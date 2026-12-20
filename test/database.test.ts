@@ -49,4 +49,25 @@ describe('NotesDatabase', () => {
     expect(database.search('quoted').map((note) => note.title)).toEqual(['Punctuation'])
     database.close()
   })
+
+  it('captures and applies a cumulative patchset', async () => {
+    const source = await NotesDatabase.open()
+    source.startPatchset()
+    const note = source.create('Draft', 'first version')
+    note.content = 'final version'
+    source.update(note)
+    source.create('Second', 'another note')
+    source.remove(source.list().find((item) => item.title === 'Draft')!.id)
+    const patchset = source.patchset()
+
+    const target = await NotesDatabase.open()
+    target.applyPatchset(patchset)
+
+    expect(patchset.byteLength).toBeGreaterThan(0)
+    expect(target.list().map((item) => item.title)).toEqual(['Second'])
+    expect(target.hasSameNotes(source)).toBe(true)
+    source.close()
+    target.close()
+  })
+
 })
