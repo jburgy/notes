@@ -1,9 +1,9 @@
 const DATABASE_NAME = 'notes.sqlite3'
 
-export async function readLocalSnapshot(filename = DATABASE_NAME) {
+export async function readLocalSnapshot() {
   try {
     const root = await navigator.storage.getDirectory()
-    const handle = await root.getFileHandle(filename)
+    const handle = await root.getFileHandle(DATABASE_NAME)
     const file = await handle.getFile()
     return new Uint8Array(await file.arrayBuffer())
   } catch (error) {

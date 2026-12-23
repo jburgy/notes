@@ -12,109 +12,47 @@ interface Env {
 const encoder = new TextEncoder()
 const SESSION_COOKIE = 'notes_session'
 const OAUTH_COOKIE = 'notes_oauth'
+const MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 
 export default {
   async fetch(request, env): Promise<Response> {
-    const url = new URL(request.url)
-    const cors = corsHeaders(env, request)
-
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { headers: cors })
-    }
-
-    if (url.pathname === '/auth/start') {
-      return startOAuth(env)
-    }
-    if (url.pathname === '/auth/callback') {
-      return completeOAuth(request, env)
-    }
-    if (url.pathname === '/auth/logout' && request.method === 'POST') {
-      if (request.headers.get('Origin') !== env.APP_ORIGIN) {
-        return new Response('Forbidden', { status: 403 })
-      }
-      return withCors(
-        new Response(null, {
-          status: 204,
-          headers: {
-            'Set-Cookie': `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`,
-          },
-        }),
-        cors,
-      )
-    }
-
-    const email = await authenticatedEmail(request, env)
-    if (url.pathname === '/session' && request.method === 'GET') {
-      return withCors(
-        email
-          ? Response.json({ email }, { headers: { 'Cache-Control': 'no-store' } })
-          : new Response('Authentication required', { status: 401 }),
-        cors,
-      )
-    }
-    if (!email) {
-      return withCors(new Response('Authentication required', { status: 401 }), cors)
-    }
-
-    if (
-      url.pathname === '/lease' ||
-      url.pathname === '/lease/renew'
-    ) {
-      return withCors(await coordinate(request, env), cors)
-    }
-
-    if (url.pathname === '/database') {
-      if (request.method === 'GET') return downloadDatabase(request, env, cors)
-      if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
-    }
-    if (url.pathname === '/patchset') {
-      if (request.method === 'GET') return downloadPatchset(request, env, cors)
-    }
-    if (url.pathname === '/head') {
-      if (request.method === 'GET') {
-        return downloadObject(
-          request,
-          env,
-          cors,
-          'notes-head.json',
-          'application/json',
-          'Head not found',
-        )
-      }
-      if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
-    }
-    if (url.pathname === '/history' && request.method === 'GET') {
-      return downloadObject(
-        request,
-        env,
-        cors,
-        'notes.history.json',
-        'application/json',
-        'History not found',
-      )
-    }
-    const revision = revisionObject(url.pathname)
-    if (revision) {
-      if (request.method === 'GET') {
-        return downloadObject(
-          request,
-          env,
-          cors,
-          revision.key,
-          'application/x-sqlite3-patchset',
-          'Revision not found',
-          true,
-          Boolean(revision.attemptKey),
-        )
-      }
-      if (request.method === 'PUT' && revision.attemptKey) {
-        return withCors(await coordinate(request, env), cors)
-      }
-    }
-
-    return withCors(new Response('Not found', { status: 404 }), cors)
+    return withCors(await route(request, env), request, env)
   },
 } satisfies ExportedHandler<Env>
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const { pathname } = new URL(request.url)
+  const { method } = request
+
+  if (method === 'OPTIONS') return new Response(null)
+  if (pathname === '/auth/start') return startOAuth(env)
+  if (pathname === '/auth/callback') return completeOAuth(request, env)
+  if (pathname === '/auth/logout' && method === 'POST') {
+    if (request.headers.get('Origin') !== env.APP_ORIGIN) {
+      return new Response('Forbidden', { status: 403 })
+    }
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Set-Cookie': `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`,
+      },
+    })
+  }
+
+  const email = await authenticatedEmail(request, env)
+  if (!email) return new Response('Authentication required', { status: 401 })
+
+  if (pathname === '/session' && method === 'GET') {
+    return Response.json({ email }, { headers: { 'Cache-Control': 'no-store' } })
+  }
+  if (pathname === '/lease' || pathname === '/lease/renew') {
+    return coordinate(request, env)
+  }
+  const stored = storedObject(pathname)
+  if (stored && method === 'GET') return download(env, stored)
+  if (stored && method === 'PUT') return coordinate(request, env)
+  return new Response('Not found', { status: 404 })
+}
 
 async function startOAuth(env: Env) {
   const state = randomBase64Url()
@@ -163,7 +101,7 @@ async function completeOAuth(request: Request, env: Env) {
     !code ||
     !constantTimeEqual(oauth.state, state ?? '')
   ) {
-    return oauthFailure(env, 'Google sign-in was cancelled or invalid')
+    return oauthFailure('Google sign-in was cancelled or invalid')
   }
 
   const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
@@ -178,16 +116,16 @@ async function completeOAuth(request: Request, env: Env) {
       redirect_uri: env.OAUTH_CALLBACK_URL,
     }),
   })
-  if (!tokenResponse.ok) return oauthFailure(env, 'Google token exchange failed')
+  if (!tokenResponse.ok) return oauthFailure('Google token exchange failed')
 
   const token = (await tokenResponse.json()) as { access_token?: string }
-  if (!token.access_token) return oauthFailure(env, 'Google did not return a token')
+  if (!token.access_token) return oauthFailure('Google did not return a token')
 
   const profileResponse = await fetch(
     'https://openidconnect.googleapis.com/v1/userinfo',
     { headers: { Authorization: `Bearer ${token.access_token}` } },
   )
-  if (!profileResponse.ok) return oauthFailure(env, 'Google profile lookup failed')
+  if (!profileResponse.ok) return oauthFailure('Google profile lookup failed')
 
   const profile = (await profileResponse.json()) as {
     email?: string
@@ -195,7 +133,7 @@ async function completeOAuth(request: Request, env: Env) {
   }
   const email = profile.email?.toLowerCase()
   if (!profile.email_verified || email !== env.ALLOWED_EMAIL.toLowerCase()) {
-    return oauthFailure(env, 'This Google account is not authorized')
+    return oauthFailure('This Google account is not authorized')
   }
 
   const session = await createSession(email, env.SESSION_SECRET)
@@ -220,59 +158,23 @@ async function completeOAuth(request: Request, env: Env) {
   )
 }
 
-async function downloadDatabase(request: Request, env: Env, cors: Headers) {
-  return downloadObject(
-    request,
-    env,
-    cors,
-    'notes.sqlite3',
-    'application/x-sqlite3',
-    'Database not found',
-  )
-}
+async function download(env: Env, stored: StoredObject) {
+  const object = await env.NOTES_BUCKET.get(stored.key)
+  if (!object) return new Response('Not found', { status: 404 })
 
-async function downloadPatchset(request: Request, env: Env, cors: Headers) {
-  return downloadObject(
-    request,
-    env,
-    cors,
-    'notes.patchset',
-    'application/x-sqlite3-patchset',
-    'Patchset not found',
-  )
-}
-
-async function downloadObject(
-  request: Request,
-  env: Env,
-  cors: Headers,
-  key: string,
-  contentType: string,
-  notFound: string,
-  exposeCreatedAt = false,
-  immutable = false,
-) {
-  const object = await env.NOTES_BUCKET.get(key)
-  if (!object) return withCors(new Response(notFound, { status: 404 }), cors)
-
-  const etag = object.httpEtag
-  const headers = new Headers(cors)
-  headers.set('ETag', etag)
-  headers.set('Last-Modified', object.uploaded.toUTCString())
-  headers.set('Content-Type', contentType)
-  headers.set(
-    'Cache-Control',
-    immutable ? 'private, max-age=31536000, immutable' : 'private, no-cache',
-  )
-  if (exposeCreatedAt) {
+  const headers = new Headers({
+    ETag: object.httpEtag,
+    'Last-Modified': object.uploaded.toUTCString(),
+    'Content-Type': stored.contentType,
+    'Cache-Control': stored.isRevision
+      ? 'private, max-age=31536000, immutable'
+      : 'private, no-cache',
+  })
+  if (stored.isRevision) {
     headers.set(
       'X-Notes-Created-At',
       object.customMetadata?.createdAt ?? object.uploaded.toISOString(),
     )
-  }
-
-  if (request.headers.get('If-None-Match') === etag) {
-    return new Response(null, { status: 304, headers })
   }
   return new Response(object.body, { headers })
 }
@@ -337,29 +239,21 @@ async function hmacKey(secret: string) {
   )
 }
 
-function corsHeaders(env: Env, request: Request) {
-  const origin = request.headers.get('Origin')
-  const headers = new Headers()
-  if (origin === env.APP_ORIGIN) {
-    headers.set('Access-Control-Allow-Origin', env.APP_ORIGIN)
-    headers.set('Access-Control-Allow-Credentials', 'true')
-    headers.set(
-      'Access-Control-Allow-Headers',
-      'Content-Type, If-Match, If-None-Match, X-Notes-Client, X-Notes-Created-At',
-    )
-    headers.set('Access-Control-Allow-Methods', 'GET, PUT, POST, DELETE, OPTIONS')
-    headers.set(
-      'Access-Control-Expose-Headers',
-      'ETag, Last-Modified, X-Notes-Created-At',
-    )
-    headers.set('Vary', 'Origin')
-  }
-  return headers
-}
-
-function withCors(response: Response, cors: Headers) {
+function withCors(response: Response, request: Request, env: Env) {
+  if (request.headers.get('Origin') !== env.APP_ORIGIN) return response
   const headers = new Headers(response.headers)
-  for (const [name, value] of cors) headers.set(name, value)
+  headers.set('Access-Control-Allow-Origin', env.APP_ORIGIN)
+  headers.set('Access-Control-Allow-Credentials', 'true')
+  headers.set(
+    'Access-Control-Allow-Headers',
+    'Content-Type, If-Match, If-None-Match, X-Notes-Client, X-Notes-Created-At',
+  )
+  headers.set('Access-Control-Allow-Methods', 'GET, PUT, POST, DELETE, OPTIONS')
+  headers.set(
+    'Access-Control-Expose-Headers',
+    'ETag, Last-Modified, X-Notes-Created-At',
+  )
+  headers.set('Vary', 'Origin')
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -383,17 +277,21 @@ function readJsonCookie<T>(request: Request, name: string) {
   }
 }
 
-function oauthFailure(env: Env, message: string) {
-  const target = new URL(env.APP_ORIGIN)
-  target.searchParams.set('auth-error', message)
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: target.toString(),
-      'Set-Cookie': `${OAUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
-      'Cache-Control': 'no-store',
+function oauthFailure(message: string) {
+  return new Response(
+    `<!doctype html>
+      <meta charset="utf-8">
+      <title>Sign-in failed · Notes</title>
+      <p>${message}. Close this window and try again.</p>`,
+    {
+      status: 403,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': `${OAUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
+      },
     },
-  })
+  )
 }
 
 function randomBase64Url(length = 32) {
@@ -451,33 +349,9 @@ export class NotesCoordinator {
     const clientId = request.headers.get('X-Notes-Client')
     if (!clientId) return new Response('Missing client identity', { status: 400 })
 
-    if (url.pathname === '/database' && request.method === 'PUT') {
-      return this.upload(
-        request,
-        clientId,
-        'notes.sqlite3',
-        'application/x-sqlite3',
-        false,
-        true,
-      )
-    }
-    if (url.pathname === '/head' && request.method === 'PUT') {
-      return this.upload(
-        request,
-        clientId,
-        'notes-head.json',
-        'application/json',
-      )
-    }
-    const revision = revisionObject(url.pathname)
-    if (revision?.attemptKey && request.method === 'PUT') {
-      return this.upload(
-        request,
-        clientId,
-        revision.key,
-        'application/x-sqlite3-patchset',
-        true,
-      )
+    const stored = storedObject(url.pathname)
+    if (stored && request.method === 'PUT') {
+      return this.upload(request, clientId, stored)
     }
     if (url.pathname === '/lease' && request.method === 'POST') {
       return this.acquire(clientId)
@@ -526,14 +400,7 @@ export class NotesCoordinator {
     )
   }
 
-  private async upload(
-    request: Request,
-    clientId: string,
-    key: string,
-    contentType: string,
-    immutableRevision = false,
-    createOnly = false,
-  ) {
+  private async upload(request: Request, clientId: string, stored: StoredObject) {
     const lease = await this.state.storage.get<LeaseRecord>('lease')
     if (!lease || lease.owner !== clientId || lease.expiresAt <= Date.now()) {
       return new Response('Write lease is no longer held by this client', {
@@ -541,59 +408,40 @@ export class NotesCoordinator {
       })
     }
 
-    if ((immutableRevision || createOnly) && request.headers.has('If-Match')) {
-      return new Response(
-        immutableRevision
-          ? 'Immutable revisions do not support If-Match'
-          : 'Bootstrap uploads do not support If-Match',
-        {
-          status: 400,
-        },
-      )
+    const etag = request.headers.get('If-Match')
+    if (stored.createOnly && etag !== null) {
+      return new Response('Create-only uploads do not support If-Match', {
+        status: 400,
+      })
     }
-
-    const contentLength = Number(request.headers.get('Content-Length') ?? 0)
-    if (contentLength > 32 * 1024 * 1024) {
-      return new Response('Database is too large', { status: 413 })
-    }
-    const data = await request.arrayBuffer()
-    if (data.byteLength > 32 * 1024 * 1024) {
-      return new Response('Database is too large', { status: 413 })
-    }
-
-    const createdAt = immutableRevision
-      ? parseCreatedAt(request.headers.get('X-Notes-Created-At'))
-      : undefined
-    if (immutableRevision && !createdAt) {
+    const createdAt = parseCreatedAt(request.headers.get('X-Notes-Created-At'))
+    if (stored.isRevision && !createdAt) {
       return new Response('Invalid or missing revision creation time', {
         status: 400,
       })
     }
 
-    const conditions = new Headers()
-    const etag = request.headers.get('If-Match')
-    if (!immutableRevision && !createOnly && etag) {
-      conditions.set('If-Match', etag)
-    } else {
-      conditions.set('If-None-Match', '*')
+    const contentLength = Number(request.headers.get('Content-Length') ?? 0)
+    if (contentLength > MAX_UPLOAD_BYTES) {
+      return new Response('Upload is too large', { status: 413 })
     }
-    const object = await this.env.NOTES_BUCKET.put(key, data, {
-      httpMetadata: { contentType },
-      ...(createdAt ? { customMetadata: { createdAt } } : {}),
-      onlyIf: conditions,
+    const data = await request.arrayBuffer()
+    if (data.byteLength > MAX_UPLOAD_BYTES) {
+      return new Response('Upload is too large', { status: 413 })
+    }
+
+    const object = await this.env.NOTES_BUCKET.put(stored.key, data, {
+      httpMetadata: { contentType: stored.contentType },
+      ...(stored.isRevision && createdAt ? { customMetadata: { createdAt } } : {}),
+      onlyIf: new Headers(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' }),
     })
     if (!object) {
-      return new Response(
-        immutableRevision
-          ? 'Immutable revision key already exists'
-          : 'Remote database changed; reopen the cloud copy',
-        {
-          status: 412,
-        },
-      )
+      return new Response('Remote object changed; reopen the cloud copy', {
+        status: 412,
+      })
     }
     return new Response(null, {
-      status: immutableRevision ? 201 : 204,
+      status: stored.isRevision ? 201 : 204,
       headers: { ETag: object.httpEtag },
     })
   }
@@ -611,25 +459,43 @@ export class NotesCoordinator {
 function leaseJson(lease: LeaseRecord, acquired: boolean) {
   return Response.json({
     acquired,
-    owner: lease.owner,
     expiresAt: new Date(lease.expiresAt).toISOString(),
   })
 }
 
-function revisionObject(pathname: string) {
-  const immutableMatch =
-    /^\/revisions\/([0-9a-f-]{36})\/([1-9]\d*)\/([0-9a-f-]{36})$/i.exec(pathname)
-  if (immutableMatch) {
+interface StoredObject {
+  key: string
+  contentType: string
+  createOnly: boolean
+  isRevision: boolean
+}
+
+function storedObject(pathname: string): StoredObject | undefined {
+  if (pathname === '/database') {
     return {
-      key: `revisions/${immutableMatch[1]}/${immutableMatch[2]}/${immutableMatch[3]}`,
-      attemptKey: immutableMatch[3],
+      key: 'notes.sqlite3',
+      contentType: 'application/x-sqlite3',
+      createOnly: true,
+      isRevision: false,
     }
   }
-
-  const legacyMatch = /^\/revisions\/([0-9a-f-]{36})\/([1-9]\d*)$/i.exec(pathname)
-  return legacyMatch
-    ? { key: `revisions/${legacyMatch[1]}/${legacyMatch[2]}` }
-    : undefined
+  if (pathname === '/head') {
+    return {
+      key: 'notes-head.json',
+      contentType: 'application/json',
+      createOnly: false,
+      isRevision: false,
+    }
+  }
+  if (/^\/revisions\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/i.test(pathname)) {
+    return {
+      key: pathname.slice(1),
+      contentType: 'application/x-sqlite3-patchset',
+      createOnly: true,
+      isRevision: true,
+    }
+  }
+  return undefined
 }
 
 function parseCreatedAt(value: string | null) {

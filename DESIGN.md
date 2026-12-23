@@ -21,6 +21,7 @@ this device is the only writer.
 - Secrets remain in Cloudflare Worker secrets.
 - The app works locally before cloud sync is configured.
 - A cloud pull compares note rows before replacing anything locally.
+- Local edits made on top of the current cloud version are kept and uploaded.
 
 ## 1. One SQLite file is the document
 
@@ -76,14 +77,32 @@ OPFS contains:
 
 The recovery copy is created only when:
 
-1. the cloud notes differ from the local notes, and
-2. the user confirms opening the cloud copy.
+1. the cloud notes differ from the local notes,
+2. the cloud has moved past the version this browser last synchronized, and
+3. the user confirms opening the cloud copy.
 
 If the note rows match, nothing is replaced and no backup is created.
 
 Do not change the recovery file into timestamped files unless a visible
 retention and recovery UI is also added. Otherwise the origin slowly fills
 with files that nobody can find.
+
+### Which cloud version the local notes include
+
+`localStorage` key `notes-cloud-tips` names the cloud versions whose content
+the local database already includes. If the cloud is still at one of them, the
+local notes are simply newer: sync keeps them and uploads the difference as one
+patchset. Two versions are listed only while a head update is in flight, because
+its response can be lost.
+
+The list is cleared when `notes.sqlite3` is missing. Otherwise a new, empty
+database would look newer than the cloud and delete every note in it.
+
+### One tab at a time
+
+Tabs share the same OPFS file, so two running tabs would overwrite each other.
+A Web Lock lets one tab run; any other tab waits until that one closes, then
+loads the saved file.
 
 ## 3. Markdown is the source of truth
 
@@ -213,19 +232,13 @@ small publication head:
 ```text
 burgy-notes/notes.sqlite3
 burgy-notes/notes-head.json
-burgy-notes/revisions/<generation>/<number>/<attempt-key>
-burgy-notes/notes.history.json    # legacy, read-only migration input
-burgy-notes/notes.patchset        # legacy, read-only migration input
+burgy-notes/revisions/<generation>/<uuid>
 ```
 
-Each revision PUT uses a fresh UUID attempt key and a
-`X-Notes-Created-At` ISO timestamp. The publication head may include
-`revisionKeys`, an ordered array whose index 0 is revision 1. A new
-revision GET URL is `/revisions/<generation>/<number>/<attempt-key>`;
-legacy `/revisions/<generation>/<number>` remains GET-only for migration.
-Existing legacy revisions may be represented by `null` in `revisionKeys`;
-null entries download through the legacy 2-segment GET, while string entries
-use immutable 3-segment GETs and cache as immutable objects.
+Each revision PUT uses a fresh UUID object key and an `X-Notes-Created-At` ISO
+timestamp. The publication head contains `generation` and an ordered
+`revisionKeys` array. Entry zero is revision 1. A failed head update leaves an
+orphan object that later clients never read; retrying creates a new UUID.
 
 R2 is object storage, not a database lock service. The Durable Object provides
 coordination; R2 provides durable bytes. A patchset written without its head
@@ -281,8 +294,12 @@ becomes worthwhile.
 
 There are two deployments:
 
-- GitHub Actions builds the static frontend and deploys Pages.
 - Wrangler deploys the Worker, R2 binding, and Durable Object.
+- GitHub Pages serves the static frontend.
+
+A push to `main` runs both from one workflow, Worker first, because the
+frontend relies on the Worker API. If the Worker deployment fails, the frontend
+is not published.
 
 The frontend can build without cloud access. Cloud deployment requires the
 Cloudflare account and its stored Worker secrets.

@@ -24,10 +24,6 @@ export class Revisions {
     this.cloud = Math.max(this.cloud, revision)
   }
 
-  cloudMatches() {
-    this.cloud = this.current
-  }
-
   cloudMissing() {
     this.cloud = this.current - 1
   }
