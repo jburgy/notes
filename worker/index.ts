@@ -67,6 +67,50 @@ export default {
       if (request.method === 'GET') return downloadDatabase(request, env, cors)
       if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
     }
+    if (url.pathname === '/patchset') {
+      if (request.method === 'GET') return downloadPatchset(request, env, cors)
+    }
+    if (url.pathname === '/head') {
+      if (request.method === 'GET') {
+        return downloadObject(
+          request,
+          env,
+          cors,
+          'notes-head.json',
+          'application/json',
+          'Head not found',
+        )
+      }
+      if (request.method === 'PUT') return withCors(await coordinate(request, env), cors)
+    }
+    if (url.pathname === '/history' && request.method === 'GET') {
+      return downloadObject(
+        request,
+        env,
+        cors,
+        'notes.history.json',
+        'application/json',
+        'History not found',
+      )
+    }
+    const revision = revisionObject(url.pathname)
+    if (revision) {
+      if (request.method === 'GET') {
+        return downloadObject(
+          request,
+          env,
+          cors,
+          revision.key,
+          'application/x-sqlite3-patchset',
+          'Revision not found',
+          true,
+          Boolean(revision.attemptKey),
+        )
+      }
+      if (request.method === 'PUT' && revision.attemptKey) {
+        return withCors(await coordinate(request, env), cors)
+      }
+    }
 
     return withCors(new Response('Not found', { status: 404 }), cors)
   },
@@ -177,15 +221,55 @@ async function completeOAuth(request: Request, env: Env) {
 }
 
 async function downloadDatabase(request: Request, env: Env, cors: Headers) {
-  const object = await env.NOTES_BUCKET.get('notes.sqlite3')
-  if (!object) return withCors(new Response('Database not found', { status: 404 }), cors)
+  return downloadObject(
+    request,
+    env,
+    cors,
+    'notes.sqlite3',
+    'application/x-sqlite3',
+    'Database not found',
+  )
+}
+
+async function downloadPatchset(request: Request, env: Env, cors: Headers) {
+  return downloadObject(
+    request,
+    env,
+    cors,
+    'notes.patchset',
+    'application/x-sqlite3-patchset',
+    'Patchset not found',
+  )
+}
+
+async function downloadObject(
+  request: Request,
+  env: Env,
+  cors: Headers,
+  key: string,
+  contentType: string,
+  notFound: string,
+  exposeCreatedAt = false,
+  immutable = false,
+) {
+  const object = await env.NOTES_BUCKET.get(key)
+  if (!object) return withCors(new Response(notFound, { status: 404 }), cors)
 
   const etag = object.httpEtag
   const headers = new Headers(cors)
   headers.set('ETag', etag)
   headers.set('Last-Modified', object.uploaded.toUTCString())
-  headers.set('Content-Type', 'application/x-sqlite3')
-  headers.set('Cache-Control', 'private, no-cache')
+  headers.set('Content-Type', contentType)
+  headers.set(
+    'Cache-Control',
+    immutable ? 'private, max-age=31536000, immutable' : 'private, no-cache',
+  )
+  if (exposeCreatedAt) {
+    headers.set(
+      'X-Notes-Created-At',
+      object.customMetadata?.createdAt ?? object.uploaded.toISOString(),
+    )
+  }
 
   if (request.headers.get('If-None-Match') === etag) {
     return new Response(null, { status: 304, headers })
@@ -261,10 +345,13 @@ function corsHeaders(env: Env, request: Request) {
     headers.set('Access-Control-Allow-Credentials', 'true')
     headers.set(
       'Access-Control-Allow-Headers',
-      'Content-Type, If-Match, If-None-Match, X-Notes-Client',
+      'Content-Type, If-Match, If-None-Match, X-Notes-Client, X-Notes-Created-At',
     )
     headers.set('Access-Control-Allow-Methods', 'GET, PUT, POST, DELETE, OPTIONS')
-    headers.set('Access-Control-Expose-Headers', 'ETag, Last-Modified')
+    headers.set(
+      'Access-Control-Expose-Headers',
+      'ETag, Last-Modified, X-Notes-Created-At',
+    )
     headers.set('Vary', 'Origin')
   }
   return headers
@@ -365,7 +452,32 @@ export class NotesCoordinator {
     if (!clientId) return new Response('Missing client identity', { status: 400 })
 
     if (url.pathname === '/database' && request.method === 'PUT') {
-      return this.upload(request, clientId)
+      return this.upload(
+        request,
+        clientId,
+        'notes.sqlite3',
+        'application/x-sqlite3',
+        false,
+        true,
+      )
+    }
+    if (url.pathname === '/head' && request.method === 'PUT') {
+      return this.upload(
+        request,
+        clientId,
+        'notes-head.json',
+        'application/json',
+      )
+    }
+    const revision = revisionObject(url.pathname)
+    if (revision?.attemptKey && request.method === 'PUT') {
+      return this.upload(
+        request,
+        clientId,
+        revision.key,
+        'application/x-sqlite3-patchset',
+        true,
+      )
     }
     if (url.pathname === '/lease' && request.method === 'POST') {
       return this.acquire(clientId)
@@ -414,12 +526,30 @@ export class NotesCoordinator {
     )
   }
 
-  private async upload(request: Request, clientId: string) {
+  private async upload(
+    request: Request,
+    clientId: string,
+    key: string,
+    contentType: string,
+    immutableRevision = false,
+    createOnly = false,
+  ) {
     const lease = await this.state.storage.get<LeaseRecord>('lease')
     if (!lease || lease.owner !== clientId || lease.expiresAt <= Date.now()) {
       return new Response('Write lease is no longer held by this client', {
         status: 423,
       })
+    }
+
+    if ((immutableRevision || createOnly) && request.headers.has('If-Match')) {
+      return new Response(
+        immutableRevision
+          ? 'Immutable revisions do not support If-Match'
+          : 'Bootstrap uploads do not support If-Match',
+        {
+          status: 400,
+        },
+      )
     }
 
     const contentLength = Number(request.headers.get('Content-Length') ?? 0)
@@ -431,24 +561,39 @@ export class NotesCoordinator {
       return new Response('Database is too large', { status: 413 })
     }
 
+    const createdAt = immutableRevision
+      ? parseCreatedAt(request.headers.get('X-Notes-Created-At'))
+      : undefined
+    if (immutableRevision && !createdAt) {
+      return new Response('Invalid or missing revision creation time', {
+        status: 400,
+      })
+    }
+
     const conditions = new Headers()
     const etag = request.headers.get('If-Match')
-    if (etag) {
+    if (!immutableRevision && !createOnly && etag) {
       conditions.set('If-Match', etag)
     } else {
       conditions.set('If-None-Match', '*')
     }
-    const object = await this.env.NOTES_BUCKET.put('notes.sqlite3', data, {
-      httpMetadata: { contentType: 'application/x-sqlite3' },
+    const object = await this.env.NOTES_BUCKET.put(key, data, {
+      httpMetadata: { contentType },
+      ...(createdAt ? { customMetadata: { createdAt } } : {}),
       onlyIf: conditions,
     })
     if (!object) {
-      return new Response('Remote database changed; reopen the cloud copy', {
-        status: 412,
-      })
+      return new Response(
+        immutableRevision
+          ? 'Immutable revision key already exists'
+          : 'Remote database changed; reopen the cloud copy',
+        {
+          status: 412,
+        },
+      )
     }
     return new Response(null, {
-      status: 204,
+      status: immutableRevision ? 201 : 204,
       headers: { ETag: object.httpEtag },
     })
   }
@@ -469,4 +614,25 @@ function leaseJson(lease: LeaseRecord, acquired: boolean) {
     owner: lease.owner,
     expiresAt: new Date(lease.expiresAt).toISOString(),
   })
+}
+
+function revisionObject(pathname: string) {
+  const immutableMatch =
+    /^\/revisions\/([0-9a-f-]{36})\/([1-9]\d*)\/([0-9a-f-]{36})$/i.exec(pathname)
+  if (immutableMatch) {
+    return {
+      key: `revisions/${immutableMatch[1]}/${immutableMatch[2]}/${immutableMatch[3]}`,
+      attemptKey: immutableMatch[3],
+    }
+  }
+
+  const legacyMatch = /^\/revisions\/([0-9a-f-]{36})\/([1-9]\d*)$/i.exec(pathname)
+  return legacyMatch
+    ? { key: `revisions/${legacyMatch[1]}/${legacyMatch[2]}` }
+    : undefined
+}
+
+function parseCreatedAt(value: string | null) {
+  if (!value || Number.isNaN(Date.parse(value))) return undefined
+  return new Date(value).toISOString()
 }

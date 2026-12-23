@@ -49,4 +49,31 @@ describe('NotesDatabase', () => {
     expect(database.search('quoted').map((note) => note.title)).toEqual(['Punctuation'])
     database.close()
   })
+
+  it('replays updates and deletes over bootstrap notes', async () => {
+    const source = await NotesDatabase.open()
+    const retained = source.create('Retained', 'old bootstrap phrase')
+    const removed = source.create('Removed', 'deleted bootstrap phrase')
+    const bootstrap = source.export()
+
+    const target = await NotesDatabase.open(bootstrap)
+    source.startPatchset()
+    retained.title = 'Updated'
+    retained.content = 'replacement bootstrap wording'
+    source.update(retained)
+    source.remove(removed.id)
+    const patchset = source.patchset()
+
+    target.applyPatchset(patchset)
+
+    expect(patchset.byteLength).toBeGreaterThan(0)
+    expect(target.list().map((item) => item.title)).toEqual(['Updated'])
+    expect(target.hasSameNotes(source)).toBe(true)
+    expect(target.search('old')).toEqual([])
+    expect(target.search('deleted')).toEqual([])
+    expect(target.search('replacement').map((item) => item.id)).toEqual([retained.id])
+    source.close()
+    target.close()
+  })
+
 })
