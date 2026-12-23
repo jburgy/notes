@@ -85,17 +85,26 @@ let saveTimer: number | undefined
 let previewTimer: number | undefined
 let uploadTimer: number | undefined
 let cloudUploading = false
+let cloudOperation: Promise<void> = Promise.resolve()
 let headEtag: string | undefined
 let cloudBootstrap: Uint8Array | undefined
 let cloudRevisions: RemoteRevision[] = []
 let cloudGeneration: string | undefined
 let pendingRevision: RemoteRevision | undefined
+let pendingRevisionCounter: number | undefined
 let cloudBaseExists = false
+let cloudIndexDatabase: NotesDatabase | undefined
+let revisionNotes: Set<string>[] = []
 let historicalDatabase: NotesDatabase | undefined
 let viewedRevision: number | undefined
+let historyRequest = 0
+let optionsRequest = 0
+let previewRequest = 0
+let editorRequest = 0
 let outputOnly = false
 let cloudMode: 'local' | 'read-only' | 'read-write' = 'local'
 let saving = false
+let savePromise: Promise<void> | undefined
 const revisions = new Revisions()
 const clientId = getClientId()
 
@@ -119,9 +128,11 @@ async function start() {
 }
 
 async function openNote(id: string) {
+  const request = ++historyRequest
   if (revisions.localDirty) {
     await save()
   }
+  if (request !== historyRequest) return
 
   const note = database.get(id)
   if (!note) {
@@ -130,6 +141,7 @@ async function openNote(id: string) {
 
   closeHistoricalView()
   activeNote = note
+  setEditorMode()
   revisionSelect.value = 'current'
   titleInput.value = note.title
   await mountEditor(note, false)
@@ -138,10 +150,13 @@ async function openNote(id: string) {
 }
 
 async function mountEditor(note: Note, readOnlyView: boolean) {
+  const request = ++editorRequest
+  window.clearTimeout(previewTimer)
   editor?.destroy()
   editor = undefined
   editorRoot.replaceChildren()
   await renderMarkdown(note.content)
+  if (request !== editorRequest) return
 
   editor = new EditorView({
     parent: editorRoot,
@@ -190,8 +205,16 @@ function scheduleSave() {
   saveTimer = window.setTimeout(() => void save(), 500)
 }
 
-async function save() {
-  if (saving) return
+function save() {
+  if (!savePromise) {
+    savePromise = saveOperation().finally(() => {
+      savePromise = undefined
+    })
+  }
+  return savePromise
+}
+
+async function saveOperation(): Promise<void> {
   if (!revisions.localDirty) {
     scheduleCloudUpload()
     return
@@ -215,7 +238,7 @@ async function save() {
     syncButton.disabled = false
   }
   if (revisions.localDirty) {
-    await save()
+    await saveOperation()
   } else {
     scheduleCloudUpload()
   }
@@ -231,7 +254,9 @@ function schedulePreview(markdownText: string) {
 }
 
 async function renderMarkdown(markdownText: string) {
+  const request = ++previewRequest
   const rendered = await marked.parse(markdownText, { async: true })
+  if (request !== previewRequest) return
   preview.innerHTML = DOMPurify.sanitize(rendered)
 }
 
@@ -247,6 +272,16 @@ function scheduleCloudUpload() {
 }
 
 async function uploadCloud() {
+  return serializeCloud(uploadCloudOperation)
+}
+
+function serializeCloud(operation: () => Promise<void>) {
+  const result = cloudOperation.then(operation, operation)
+  cloudOperation = result.catch(() => {})
+  return result
+}
+
+async function uploadCloudOperation() {
   if (
     cloudMode !== 'read-write' ||
     !revisions.cloudDirty ||
@@ -256,19 +291,22 @@ async function uploadCloud() {
   ) return
   cloudUploading = true
   syncStatus.textContent = 'Uploading…'
-  const revision = revisions.current
+  let revision = revisions.local
   let uploadCompleted = false
   try {
     const uploadingPatchset = cloudBaseExists
     if (uploadingPatchset) {
+      if (!cloudIndexDatabase) await rebuildHistoryIndex()
       if (!pendingRevision) {
         pendingRevision = {
           number: cloudRevisions.length + 1,
           createdAt: new Date().toISOString(),
           patchset: database.patchset(),
         }
+        pendingRevisionCounter = revision
         database.startPatchset()
       }
+      revision = pendingRevisionCounter!
       cloudGeneration ??= crypto.randomUUID()
       if (!headEtag) {
         for (const legacyRevision of cloudRevisions) {
@@ -284,24 +322,50 @@ async function uploadCloud() {
         {
           generation: cloudGeneration,
           revision: pendingRevision.number,
+          revisionKeys: [
+            ...cloudRevisions.map((revision) => revision.attemptKey ?? null),
+            pendingRevision.attemptKey!,
+          ],
         },
         headEtag,
         clientId,
       )
       headEtag = result.etag
-      cloudRevisions = [...cloudRevisions, pendingRevision]
+      const published = pendingRevision
+      cloudRevisions = [...cloudRevisions, published]
       pendingRevision = undefined
+      pendingRevisionCounter = undefined
+      revisions.savedCloud(revision)
+      try {
+        cloudIndexDatabase!.applyPatchset(published.patchset)
+        revisionNotes.push(noteIds(cloudIndexDatabase!))
+      } catch {
+        cloudIndexDatabase?.close()
+        cloudIndexDatabase = undefined
+        revisionNotes = []
+        await rebuildHistoryIndex()
+      }
     } else {
       database.startPatchset()
       const snapshot = database.export()
       database.startPatchset()
-      await sync.upload(snapshot, undefined, clientId)
+      const indexDatabase = await NotesDatabase.open(snapshot)
+      try {
+        await sync.upload(snapshot, undefined, clientId)
+      } catch (error) {
+        indexDatabase.close()
+        throw error
+      }
       cloudBaseExists = true
       cloudBootstrap = snapshot
+      cloudIndexDatabase?.close()
+      cloudIndexDatabase = indexDatabase
+      revisionNotes = [noteIds(cloudIndexDatabase)]
       cloudRevisions = []
       cloudGeneration = undefined
       headEtag = undefined
       pendingRevision = undefined
+      pendingRevisionCounter = undefined
     }
     revisions.savedCloud(revision)
     syncStatus.textContent = `Cloud saved ${formatTime(new Date())}`
@@ -318,6 +382,10 @@ async function uploadCloud() {
 }
 
 async function syncNow() {
+  return serializeCloud(syncNowOperation)
+}
+
+async function syncNowOperation() {
   if (saving) return
   if (revisions.localDirty) await save()
   syncStatus.textContent = 'Opening cloud copy…'
@@ -339,10 +407,15 @@ async function syncNow() {
     let remoteNeedsUpload = false
     if (remote.status === 'ok') {
       const remoteDatabase = await NotesDatabase.open(remote.data)
+      const remoteRevisionNotes = [noteIds(remoteDatabase)]
       for (const revision of remote.revisions) {
         remoteDatabase.applyPatchset(revision.patchset)
+        remoteRevisionNotes.push(noteIds(remoteDatabase))
       }
+      const remoteIndexSnapshot = remoteDatabase.export()
       const local = database.export()
+      const comparedRevision = revisions.local
+      const comparedCurrent = revisions.current
       cloudMatchedLocal = database.hasSameNotes(remoteDatabase)
       if (!cloudMatchedLocal) {
         if (
@@ -358,6 +431,14 @@ async function syncNow() {
           return
         }
         await saveRemoteConflictSnapshot(local)
+        if (revisions.current !== comparedCurrent) {
+          remoteDatabase.close()
+          cloudMode = 'local'
+          setEditorMode()
+          await sync.release(clientId)
+          syncStatus.textContent = 'Local edits changed while opening the cloud copy; retry sync'
+          return
+        }
         database.close()
         database = remoteDatabase
         database.startPatchset()
@@ -370,25 +451,31 @@ async function syncNow() {
           revisions.changed()
           remoteNeedsUpload = true
         }
+        const persistedRevision = revisions.current
         await persist()
-        revisions.savedLocal(revisions.current)
+        revisions.savedLocal(persistedRevision)
         renderNotes()
         await openNote(activeNote.id)
       } else {
-        remoteDatabase.close()
         database.startPatchset()
       }
+      const indexDatabase = cloudMatchedLocal
+        ? remoteDatabase
+        : await NotesDatabase.open(remoteIndexSnapshot)
+      cloudIndexDatabase?.close()
+      cloudIndexDatabase = indexDatabase
+      revisionNotes = remoteRevisionNotes
       cloudBaseExists = true
       cloudBootstrap = remote.data
       cloudRevisions = remote.revisions
       cloudGeneration = remote.head?.generation
       headEtag = remote.headEtag
       pendingRevision = undefined
+      pendingRevisionCounter = undefined
+      if (!remoteNeedsUpload) revisions.savedCloud(comparedRevision)
       await renderRevisionOptions()
       if (remoteNeedsUpload) {
         scheduleCloudUpload()
-      } else {
-        revisions.cloudMatches()
       }
     } else if (remote.status === 'missing' && lease.acquired) {
       headEtag = undefined
@@ -397,8 +484,12 @@ async function syncNow() {
       cloudGeneration = undefined
       cloudBaseExists = false
       pendingRevision = undefined
+      pendingRevisionCounter = undefined
+      cloudIndexDatabase?.close()
+      cloudIndexDatabase = undefined
+      revisionNotes = []
       revisions.cloudMissing()
-      await uploadCloud()
+      await uploadCloudOperation()
     }
 
     syncStatus.textContent = lease.acquired
@@ -426,40 +517,45 @@ async function refreshIdentity() {
 }
 
 async function renderRevisionOptions() {
-  const current = new Option('Current', 'current')
-  revisionSelect.replaceChildren(current)
-  revisionSelect.disabled = !cloudBootstrap || !cloudRevisions.length
-  revisionSelect.value = viewedRevision?.toString() ?? 'current'
-  if (!cloudBootstrap || !cloudRevisions.length || !activeNote) return
-
-  const probe = await NotesDatabase.open(cloudBootstrap)
-  try {
-    for (const revision of cloudRevisions) {
-      probe.applyPatchset(revision.patchset)
-      if (!probe.get(activeNote.id)) continue
-      revisionSelect.add(
-        new Option(
-          `Revision #${revision.number} · ${formatDate(revision.createdAt)}`,
-          revision.number.toString(),
-        ),
-      )
-    }
-  } finally {
-    probe.close()
+  const request = ++optionsRequest
+  const noteId = activeNote.id
+  const options = [new Option('Current', 'current')]
+  if (cloudBootstrap && revisionNotes[0]?.has(noteId)) {
+    options.push(new Option('Revision #0', '0'))
   }
+  for (const revision of cloudRevisions) {
+    if (!revisionNotes[revision.number]?.has(noteId)) continue
+    options.push(new Option(
+      `Revision #${revision.number} · ${formatDate(revision.createdAt)}`,
+      revision.number.toString(),
+    ))
+  }
+  if (request !== optionsRequest || activeNote.id !== noteId) return
+  revisionSelect.replaceChildren(...options)
+  revisionSelect.disabled = options.length === 1
+  revisionSelect.value = viewedRevision?.toString() ?? 'current'
 }
 
 async function viewRevision(number: number) {
   if (!cloudBootstrap) return
+  const request = ++historyRequest
+  const noteId = activeNote.id
+  const bootstrap = cloudBootstrap
+  const remoteRevisions = cloudRevisions
   if (revisions.localDirty) await save()
+  if (request !== historyRequest || activeNote.id !== noteId) return
 
-  const historical = await NotesDatabase.open(cloudBootstrap)
+  const historical = await NotesDatabase.open(bootstrap)
   try {
-    for (const revision of cloudRevisions) {
+    if (request !== historyRequest || activeNote.id !== noteId) {
+      historical.close()
+      return
+    }
+    for (const revision of remoteRevisions) {
       if (revision.number > number) break
       historical.applyPatchset(revision.patchset)
     }
-    const note = historical.get(activeNote.id)
+    const note = historical.get(noteId)
     if (!note) {
       historical.close()
       syncStatus.textContent = `This note did not exist at revision #${number}`
@@ -483,6 +579,28 @@ function closeHistoricalView() {
   historicalDatabase?.close()
   historicalDatabase = undefined
   viewedRevision = undefined
+}
+
+function noteIds(source: NotesDatabase) {
+  return new Set(source.list().map((note) => note.id))
+}
+
+async function rebuildHistoryIndex() {
+  if (!cloudBootstrap) throw new Error('Cloud bootstrap is unavailable')
+  const index = await NotesDatabase.open(cloudBootstrap)
+  try {
+    const notes = [noteIds(index)]
+    for (const revision of cloudRevisions) {
+      index.applyPatchset(revision.patchset)
+      notes.push(noteIds(index))
+    }
+    cloudIndexDatabase?.close()
+    cloudIndexDatabase = index
+    revisionNotes = notes
+  } catch (error) {
+    index.close()
+    throw error
+  }
 }
 
 async function renewLease() {
@@ -559,6 +677,7 @@ newButton.addEventListener('click', async () => {
 revisionSelect.addEventListener('change', async () => {
   const number = Number(revisionSelect.value)
   if (!Number.isInteger(number)) {
+    historyRequest++
     closeHistoricalView()
     revisionSelect.value = 'current'
     titleInput.value = activeNote.title

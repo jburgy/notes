@@ -6,11 +6,13 @@ export interface RemoteRevision {
   number: number
   createdAt: string
   patchset: Uint8Array
+  attemptKey?: string
 }
 
 export interface RemoteHead {
   generation: string
   revision: number
+  revisionKeys?: Array<string | null>
 }
 
 type RemoteSnapshot =
@@ -33,6 +35,10 @@ export interface Lease {
 
 export class SyncClient {
   private readonly apiUrl: string
+  private readonly immutableRevisions = new Map<
+    string,
+    { createdAt: string; patchset: Uint8Array }
+  >()
 
   constructor(apiUrl: string) {
     this.apiUrl = apiUrl.replace(/\/$/, '')
@@ -72,14 +78,11 @@ export class SyncClient {
     if (headResponse.ok) {
       const headEtag = requiredEtag(headResponse, 'Remote head')
       const head = parseHead(await headResponse.json())
-      const [databaseResponse, ...revisionResponses] = await Promise.all([
-        fetch(`${this.apiUrl}/database`, {
-          credentials: 'include',
-          headers: etag ? { 'If-None-Match': etag } : undefined,
-          cache: 'no-store',
-        }),
-        ...revisionRequests(this.apiUrl, head),
-      ])
+      const databaseResponse = await fetch(`${this.apiUrl}/database`, {
+        credentials: 'include',
+        headers: etag ? { 'If-None-Match': etag } : undefined,
+        cache: 'no-store',
+      })
       if (databaseResponse.status === 304) {
         return {
           status: 'not-modified',
@@ -91,19 +94,7 @@ export class SyncClient {
       }
       if (!databaseResponse.ok) throw await responseError(databaseResponse)
 
-      const revisions = await Promise.all(
-        revisionResponses.map(async (response, index) => {
-          if (!response.ok) throw await responseError(response)
-          return {
-            number: index + 1,
-            createdAt: validTimestamp(
-              response.headers.get('Last-Modified'),
-              index + 1,
-            ),
-            patchset: new Uint8Array(await response.arrayBuffer()),
-          }
-        }),
-      )
+      const revisions = await this.downloadRevisions(head)
       return {
         status: 'ok',
         data: new Uint8Array(await databaseResponse.arrayBuffer()),
@@ -189,19 +180,28 @@ export class SyncClient {
     }
   }
 
-  async uploadRevision(generation: string, revision: RemoteRevision, clientId: string) {
-    const path = `/revisions/${generation}/${revision.number}`
+  async uploadRevision(
+    generation: string,
+    revision: RemoteRevision,
+    clientId: string,
+  ) {
+    const attemptKey = revision.attemptKey ?? randomAttemptKey()
+    revision.attemptKey = attemptKey
+    const path = `/revisions/${generation}/${revision.number}/${attemptKey}`
     const response = await fetch(`${this.apiUrl}${path}`, {
       method: 'PUT',
       credentials: 'include',
       headers: {
         'Content-Type': 'application/x-sqlite3-patchset',
         'X-Notes-Client': clientId,
+        'X-Notes-Created-At': revision.createdAt,
         'If-None-Match': '*',
       },
       body: revision.patchset as BodyInit,
     })
     if (response.status === 412) {
+      const cached = this.immutableRevisions.get(path)
+      if (cached && bytesEqual(revision.patchset, cached.patchset)) return
       const existing = await fetch(`${this.apiUrl}${path}`, {
         credentials: 'include',
         cache: 'no-store',
@@ -213,11 +213,29 @@ export class SyncClient {
           new Uint8Array(await existing.arrayBuffer()),
         )
       ) {
+        this.immutableRevisions.set(path, {
+          createdAt: validTimestamp(
+            existing.headers.get('X-Notes-Created-At') ??
+              existing.headers.get('Last-Modified') ??
+              revision.createdAt,
+            revision.number,
+          ),
+          patchset: revision.patchset,
+        })
         return
       }
       throw new Error('Revision object already exists with different data')
     }
     if (!response.ok) throw await responseError(response)
+    this.immutableRevisions.set(path, {
+      createdAt: validTimestamp(
+        response.headers.get('X-Notes-Created-At') ??
+          response.headers.get('Last-Modified') ??
+          revision.createdAt,
+        revision.number,
+      ),
+      patchset: revision.patchset,
+    })
   }
 
   async acquire(clientId: string) {
@@ -232,14 +250,14 @@ export class SyncClient {
     return this.lease('/lease', 'DELETE', clientId)
   }
 
-  async upload(data: Uint8Array, etag: string | undefined, clientId: string) {
+  async upload(data: Uint8Array, _etag: string | undefined, clientId: string) {
     const response = await fetch(`${this.apiUrl}/database`, {
       method: 'PUT',
       credentials: 'include',
       headers: {
         'Content-Type': 'application/x-sqlite3',
         'X-Notes-Client': clientId,
-        ...(etag ? { 'If-Match': etag } : {}),
+        'If-None-Match': '*',
       },
       body: data as BodyInit,
     })
@@ -258,6 +276,7 @@ export class SyncClient {
     etag: string | undefined,
     clientId: string,
   ) {
+    const body = JSON.stringify({ version: 1, ...head })
     const response = await fetch(`${this.apiUrl}/head`, {
       method: 'PUT',
       credentials: 'include',
@@ -266,9 +285,24 @@ export class SyncClient {
         'X-Notes-Client': clientId,
         ...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' }),
       },
-      body: JSON.stringify({ version: 1, ...head }),
+      body,
     })
     if (response.status === 409 || response.status === 412) {
+      const existing = await fetch(`${this.apiUrl}/head`, {
+        credentials: 'include',
+        cache: 'no-store',
+      })
+      if (existing.ok) {
+        const existingEtag = requiredEtag(existing, 'Remote head')
+        const existingHead = parseHead(await existing.json())
+        if (
+          existingHead.generation === head.generation &&
+          existingHead.revision === head.revision &&
+          stringArraysEqual(existingHead.revisionKeys, head.revisionKeys)
+        ) {
+          return { etag: existingEtag }
+        }
+      }
       throw new Error('The database changed on another device; reload before retrying')
     }
     if (!response.ok) throw await responseError(response)
@@ -276,6 +310,56 @@ export class SyncClient {
     const uploadedEtag = response.headers.get('ETag')
     if (!uploadedEtag) throw new Error('Head upload did not return an ETag')
     return { etag: uploadedEtag }
+  }
+
+  private async downloadRevisions(head: RemoteHead): Promise<RemoteRevision[]> {
+    const revisions: RemoteRevision[] = new Array(head.revision)
+    for (let start = 0; start < head.revision; start += 8) {
+      const indexes = Array.from(
+        { length: Math.min(8, head.revision - start) },
+        (_, offset) => start + offset,
+      )
+      await Promise.all(
+        indexes.map(async (index) => {
+          const number = index + 1
+          const attemptKey = head.revisionKeys?.[index]
+          const path =
+            typeof attemptKey === 'string'
+              ? `/revisions/${head.generation}/${number}/${attemptKey}`
+              : `/revisions/${head.generation}/${number}`
+          const cached = this.immutableRevisions.get(path)
+          if (cached) {
+            revisions[index] = {
+              number,
+              createdAt: cached.createdAt,
+              patchset: cached.patchset,
+              ...(typeof attemptKey === 'string' ? { attemptKey } : {}),
+            }
+            return
+          }
+
+          const response = await fetch(`${this.apiUrl}${path}`, {
+            credentials: 'include',
+            cache: 'force-cache',
+          })
+          if (!response.ok) throw await responseError(response)
+          const patchset = new Uint8Array(await response.arrayBuffer())
+          const createdAt = validTimestamp(
+            response.headers.get('X-Notes-Created-At') ??
+              response.headers.get('Last-Modified'),
+            number,
+          )
+          revisions[index] = {
+            number,
+            createdAt,
+            patchset,
+            ...(typeof attemptKey === 'string' ? { attemptKey } : {}),
+          }
+          this.immutableRevisions.set(path, { createdAt, patchset })
+        }),
+      )
+    }
+    return revisions
   }
 
   private async lease(path: string, method: string, clientId: string) {
@@ -353,16 +437,20 @@ function parseHead(value: unknown): RemoteHead {
   ) {
     throw new Error('Remote head has an unsupported format')
   }
-  return { generation: value.generation, revision: value.revision }
-}
-
-function revisionRequests(apiUrl: string, head: RemoteHead) {
-  return Array.from({ length: head.revision }, (_, index) =>
-    fetch(`${apiUrl}/revisions/${head.generation}/${index + 1}`, {
-      credentials: 'include',
-      cache: 'no-store',
-    }),
-  )
+  let revisionKeys: Array<string | null> | undefined
+  if ('revisionKeys' in value) {
+    if (
+      !Array.isArray(value.revisionKeys) ||
+      value.revisionKeys.length !== value.revision ||
+      value.revisionKeys.some(
+        (key) => key !== null && (typeof key !== 'string' || !isAttemptKey(key)),
+      )
+    ) {
+      throw new Error('Remote head has an unsupported revision key format')
+    }
+    revisionKeys = value.revisionKeys
+  }
+  return { generation: value.generation, revision: value.revision, revisionKeys }
 }
 
 function requiredEtag(response: Response, label: string) {
@@ -383,4 +471,20 @@ function bytesEqual(left: Uint8Array, right: Uint8Array) {
     left.byteLength === right.byteLength &&
     left.every((byte, index) => byte === right[index])
   )
+}
+
+function randomAttemptKey() {
+  return crypto.randomUUID()
+}
+
+function isAttemptKey(value: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+}
+
+function stringArraysEqual(
+  left: Array<string | null> | undefined,
+  right: Array<string | null> | undefined,
+) {
+  if (left === undefined || right === undefined) return left === right
+  return left.length === right.length && left.every((value, index) => value === right[index])
 }

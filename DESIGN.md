@@ -213,10 +213,19 @@ small publication head:
 ```text
 burgy-notes/notes.sqlite3
 burgy-notes/notes-head.json
-burgy-notes/revisions/<generation>/<number>
+burgy-notes/revisions/<generation>/<number>/<attempt-key>
 burgy-notes/notes.history.json    # legacy, read-only migration input
 burgy-notes/notes.patchset        # legacy, read-only migration input
 ```
+
+Each revision PUT uses a fresh UUID attempt key and a
+`X-Notes-Created-At` ISO timestamp. The publication head may include
+`revisionKeys`, an ordered array whose index 0 is revision 1. A new
+revision GET URL is `/revisions/<generation>/<number>/<attempt-key>`;
+legacy `/revisions/<generation>/<number>` remains GET-only for migration.
+Existing legacy revisions may be represented by `null` in `revisionKeys`;
+null entries download through the legacy 2-segment GET, while string entries
+use immutable 3-segment GETs and cache as immutable objects.
 
 R2 is object storage, not a database lock service. The Durable Object provides
 coordination; R2 provides durable bytes. A patchset written without its head
