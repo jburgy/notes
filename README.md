@@ -75,9 +75,10 @@ Run all frontend and Worker checks with:
 npm run check
 ```
 
-## Deploy the frontend
+## Deploy
 
-The Pages workflow builds the site with `/notes/` as its base path and deploys
+A push to `main` tests the project, deploys the Worker, then publishes the
+frontend. The workflow builds the site with `/notes/` as its base path and deploys
 `dist/`. After the first push, select **GitHub Actions** as the Pages source in
 repository settings if GitHub has not already done so.
 
@@ -103,11 +104,16 @@ site resolves below it at:
    npx wrangler secret put SESSION_SECRET
    ```
 
-6. Deploy:
+6. Create a Cloudflare API token from the **Edit Cloudflare Workers** template,
+   limited to this account. Store it and the account ID where only `main` can
+   read them:
 
    ```sh
-   npm run worker:deploy
+   gh secret set CLOUDFLARE_API_TOKEN --env github-pages
+   gh secret set CLOUDFLARE_ACCOUNT_ID --env github-pages
    ```
+
+7. Push to `main`, or deploy the Worker by hand with `npm run worker:deploy`.
 
 `SESSION_SECRET` should be a random value with at least 32 bytes of entropy.
 The allowlist and origins live in `wrangler.toml`; rotate the Google client

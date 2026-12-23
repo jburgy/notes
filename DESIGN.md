@@ -294,8 +294,12 @@ becomes worthwhile.
 
 There are two deployments:
 
-- GitHub Actions builds the static frontend and deploys Pages.
 - Wrangler deploys the Worker, R2 binding, and Durable Object.
+- GitHub Pages serves the static frontend.
+
+A push to `main` runs both from one workflow, Worker first, because the
+frontend relies on the Worker API. If the Worker deployment fails, the frontend
+is not published.
 
 The frontend can build without cloud access. Cloud deployment requires the
 Cloudflare account and its stored Worker secrets.
