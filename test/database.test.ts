@@ -76,4 +76,25 @@ describe('NotesDatabase', () => {
     target.close()
   })
 
+  it('builds the patchset that brings an older cloud copy up to date', async () => {
+    const local = await NotesDatabase.open()
+    const edited = local.create('Edited', 'before')
+    const removed = local.create('Removed', 'gone soon')
+    local.create('Untouched', 'same')
+    const cloudSnapshot = local.export()
+    edited.content = 'after'
+    local.update(edited)
+    local.remove(removed.id)
+    local.create('Added', 'new')
+
+    const base = await NotesDatabase.open(cloudSnapshot)
+    const patchset = local.patchsetFrom(base)
+    const cloud = await NotesDatabase.open(cloudSnapshot)
+    cloud.applyPatchset(patchset)
+
+    expect(cloud.hasSameNotes(local)).toBe(true)
+    expect(cloud.noteIds()).toEqual(local.noteIds())
+    expect(new TextDecoder().decode(patchset)).not.toContain('Untouched')
+    for (const database of [local, base, cloud]) database.close()
+  })
 })

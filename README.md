@@ -37,9 +37,12 @@ storage, editor, and synchronization decisions.
   toolbar as a read-only historical note. The output-only button hides the
   Markdown source without affecting the editor state.
 - **Safe cloud open:** logically identical cloud and local notes reuse the
-  current OPFS file without a prompt or backup. A differing cloud copy prompts
-  before replacement and preserves one recovery file named
+  current OPFS file without a prompt or backup. Local edits made since the last
+  sync are kept and uploaded if the cloud has not changed. Otherwise a differing
+  cloud copy prompts before replacement and preserves one recovery file named
   `notes-before-cloud.sqlite3`.
+- **One tab at a time:** tabs share one OPFS file, so a second tab waits until
+  the first one closes.
 
 Datasette is not the right fit for this client-first application because it is
 principally a server-side read/exploration product.

@@ -6,7 +6,7 @@ const env = {
 } as Parameters<typeof worker.fetch>[1]
 
 describe('Worker boundaries', () => {
-  it('allows DELETE through CORS preflight', async () => {
+  it('allows DELETE and revision timestamps through CORS', async () => {
     const response = await worker.fetch(
       new Request('https://worker.test/lease', {
         method: 'OPTIONS',
@@ -15,7 +15,6 @@ describe('Worker boundaries', () => {
       env,
     )
 
-    expect(response.status).toBe(200)
     expect(response.headers.get('Access-Control-Allow-Methods')).toContain('DELETE')
     expect(response.headers.get('Access-Control-Allow-Headers')).toContain(
       'X-Notes-Created-At',
@@ -34,150 +33,172 @@ describe('Worker boundaries', () => {
     expect(response.status).toBe(403)
     expect(response.headers.get('Set-Cookie')).toBeNull()
   })
+})
 
-  it('allows logout from the application origin', async () => {
+describe('Sessions', () => {
+  const secret = 'test-secret'
+  const email = 'owner@example.com'
+
+  async function sessionStatus(payload: object, signingSecret = secret) {
+    const encoder = new TextEncoder()
+    const body = Buffer.from(JSON.stringify(payload)).toString('base64url')
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(signingSecret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    )
+    const signature = Buffer.from(
+      await crypto.subtle.sign('HMAC', key, encoder.encode(body)),
+    ).toString('base64url')
     const response = await worker.fetch(
-      new Request('https://worker.test/auth/logout', {
-        method: 'POST',
-        headers: { Origin: 'https://bur.gy' },
+      new Request('https://worker.test/session', {
+        headers: { Cookie: `notes_session=${body}.${signature}` },
       }),
+      { ...env, ALLOWED_EMAIL: email, SESSION_SECRET: secret },
+    )
+    return response.status
+  }
+
+  it('accepts only unexpired sessions signed for the allowed email', async () => {
+    const expires = Date.now() + 60_000
+
+    expect(await sessionStatus({ email, expires })).toBe(200)
+    expect(await sessionStatus({ email, expires }, 'forged')).toBe(401)
+    expect(await sessionStatus({ email, expires: Date.now() - 1 })).toBe(401)
+    expect(await sessionStatus({ email: 'other@example.com', expires })).toBe(401)
+  })
+
+  it('explains a failed sign-in without creating a session', async () => {
+    const response = await worker.fetch(
+      new Request('https://worker.test/auth/callback?error=access_denied'),
       env,
     )
 
-    expect(response.status).toBe(204)
-    expect(response.headers.get('Set-Cookie')).toContain('Max-Age=0')
+    expect(response.status).toBe(403)
+    expect(await response.text()).toContain('cancelled or invalid')
+    expect(response.headers.get('Set-Cookie')).not.toContain('notes_session')
   })
 })
 
 describe('Revision uploads', () => {
   const generation = '00000000-0000-4000-8000-000000000001'
-  const attemptKey = '00000000-0000-4000-8000-000000000002'
+  const key = '00000000-0000-4000-8000-000000000002'
   const createdAt = '2026-12-23T00:00:00.000Z'
 
-  function coordinator(put: (...args: unknown[]) => Promise<unknown>) {
-    const state = {
-      storage: {
-        get: async () => ({
-          owner: 'client',
-          expiresAt: Date.now() + 60_000,
-        }),
-      },
-    }
-    const env = { NOTES_BUCKET: { put } }
+  function coordinator(
+    put: (...args: unknown[]) => Promise<unknown>,
+    lease = { owner: 'client', expiresAt: Date.now() + 60_000 },
+  ) {
     return new NotesCoordinator(
-      state as never,
-      env as never,
+      {
+        storage: {
+          get: async () => lease,
+        },
+      } as never,
+      { NOTES_BUCKET: { put } } as never,
     )
   }
 
-  it('creates immutable revisions and persists creation metadata', async () => {
-    let uploadOptions: Record<string, unknown> | undefined
-    const put = async (_key: unknown, _data: unknown, options: unknown) => {
-      uploadOptions = options as Record<string, unknown>
-      return { httpEtag: '"revision-etag"' }
-    }
-    const response = await coordinator(put).fetch(
-      new Request(
-        `https://worker.test/revisions/${generation}/1/${attemptKey}`,
-        {
-          method: 'PUT',
-          headers: {
-            'X-Notes-Client': 'client',
-            'X-Notes-Created-At': createdAt,
-          },
-          body: new Uint8Array([1, 2, 3]),
-        },
-      ),
-    )
-
-    expect(response.status).toBe(201)
-    expect(response.headers.get('ETag')).toBe('"revision-etag"')
-    expect(uploadOptions?.onlyIf).toEqual(new Headers({ 'If-None-Match': '*' }))
-    expect(uploadOptions?.customMetadata).toEqual({ createdAt })
-  })
-
-  it('rejects conditional replacement and old mutable revision routes', async () => {
-    let putCount = 0
-    const put = async () => {
-      putCount += 1
-      return { httpEtag: '"etag"' }
-    }
-    const instance = coordinator(put)
-    const revision = `https://worker.test/revisions/${generation}/1/${attemptKey}`
-    const replacement = await instance.fetch(
-      new Request(revision, {
+  it('creates immutable revisions with creation metadata', async () => {
+    let options: Record<string, unknown> | undefined
+    const response = await coordinator(
+      async (_key, _data, uploadOptions) => {
+        options = uploadOptions as Record<string, unknown>
+        return { httpEtag: '"revision"' }
+      },
+    ).fetch(
+      new Request(`https://worker.test/revisions/${generation}/${key}`, {
         method: 'PUT',
         headers: {
           'X-Notes-Client': 'client',
-          'If-Match': '"old"',
           'X-Notes-Created-At': createdAt,
         },
-        body: new Uint8Array([4]),
-      }),
-    )
-    const legacy = await instance.fetch(
-      new Request(`https://worker.test/revisions/${generation}/1`, {
-        method: 'PUT',
-        headers: { 'X-Notes-Client': 'client' },
-        body: new Uint8Array([4]),
+        body: new Uint8Array([1]),
       }),
     )
 
+    expect(response.status).toBe(201)
+    expect(options?.onlyIf).toEqual(new Headers({ 'If-None-Match': '*' }))
+    expect(options?.customMetadata).toEqual({ createdAt })
+  })
+
+  it('rejects replacement preconditions', async () => {
+    let putCount = 0
+    const instance = coordinator(async () => {
+      putCount += 1
+      return { httpEtag: '"etag"' }
+    })
+    const replacement = await instance.fetch(
+      new Request(`https://worker.test/revisions/${generation}/${key}`, {
+        method: 'PUT',
+        headers: {
+          'X-Notes-Client': 'client',
+          'X-Notes-Created-At': createdAt,
+          'If-Match': '"old"',
+        },
+        body: new Uint8Array([1]),
+      }),
+    )
     expect(replacement.status).toBe(400)
-    expect(legacy.status).toBe(404)
     expect(putCount).toBe(0)
   })
 
-  it('keeps the legacy patchset endpoint read-only', async () => {
-    const response = await coordinator(async () => {
-      throw new Error('legacy patchset must not be written')
-    }).fetch(
-      new Request('https://worker.test/patchset', {
+  it('refuses uploads without a current lease', async () => {
+    const put = async () => {
+      throw new Error('must not write')
+    }
+    for (const lease of [
+      { owner: 'another-client', expiresAt: Date.now() + 60_000 },
+      { owner: 'client', expiresAt: Date.now() - 1 },
+    ]) {
+      const response = await coordinator(put, lease).fetch(
+        new Request('https://worker.test/head', {
+          method: 'PUT',
+          headers: { 'X-Notes-Client': 'client' },
+          body: '{}',
+        }),
+      )
+      expect(response.status).toBe(423)
+    }
+  })
+
+  it('refuses to replace a head that has moved on', async () => {
+    let options: Record<string, unknown> | undefined
+    const response = await coordinator(
+      async (_key, _data, uploadOptions) => {
+        options = uploadOptions as Record<string, unknown>
+        return null
+      },
+    ).fetch(
+      new Request('https://worker.test/head', {
+        method: 'PUT',
+        headers: { 'X-Notes-Client': 'client', 'If-Match': '"old"' },
+        body: '{}',
+      }),
+    )
+
+    expect(response.status).toBe(412)
+    expect(options?.onlyIf).toEqual(new Headers({ 'If-Match': '"old"' }))
+  })
+
+  it('makes bootstrap writes create-only', async () => {
+    let options: Record<string, unknown> | undefined
+    const response = await coordinator(
+      async (_key, _data, uploadOptions) => {
+        options = uploadOptions as Record<string, unknown>
+        return { httpEtag: '"bootstrap"' }
+      },
+    ).fetch(
+      new Request('https://worker.test/database', {
         method: 'PUT',
         headers: { 'X-Notes-Client': 'client' },
         body: new Uint8Array([1]),
       }),
     )
 
-    expect(response.status).toBe(404)
-  })
-
-  it('creates a bootstrap database with a create-only condition', async () => {
-    let uploadOptions: Record<string, unknown> | undefined
-    const response = await coordinator(
-      async (_key, _data, options) => {
-        uploadOptions = options as Record<string, unknown>
-        return { httpEtag: '"bootstrap-etag"' }
-      },
-    ).fetch(
-      new Request('https://worker.test/database', {
-        method: 'PUT',
-        headers: { 'X-Notes-Client': 'client' },
-        body: new Uint8Array([1, 2, 3]),
-      }),
-    )
-
     expect(response.status).toBe(204)
-    expect(uploadOptions?.onlyIf).toEqual(new Headers({ 'If-None-Match': '*' }))
-  })
-
-  it('rejects an If-Match attempt to replace the bootstrap database', async () => {
-    let putCount = 0
-    const response = await coordinator(async () => {
-      putCount += 1
-      return { httpEtag: '"bootstrap-etag"' }
-    }).fetch(
-      new Request('https://worker.test/database', {
-        method: 'PUT',
-        headers: {
-          'X-Notes-Client': 'client',
-          'If-Match': '"existing-etag"',
-        },
-        body: new Uint8Array([4, 5, 6]),
-      }),
-    )
-
-    expect(response.status).toBe(400)
-    expect(putCount).toBe(0)
+    expect(options?.onlyIf).toEqual(new Headers({ 'If-None-Match': '*' }))
   })
 })

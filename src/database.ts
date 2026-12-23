@@ -87,29 +87,19 @@ export class NotesDatabase {
     return row ? toNote(row) : undefined
   }
 
+  noteIds() {
+    return new Set(this.connection.selectValues('SELECT id FROM notes') as string[])
+  }
+
   hasSameNotes(other: NotesDatabase) {
-    const ownRows = this.connection.selectObjects(
+    return JSON.stringify(this.rowsById()) === JSON.stringify(other.rowsById())
+  }
+
+  private rowsById() {
+    return this.connection.selectObjects(
       `SELECT id, title, content, created_at, updated_at
        FROM notes
        ORDER BY id`,
-    )
-    const otherRows = other.connection.selectObjects(
-      `SELECT id, title, content, created_at, updated_at
-       FROM notes
-       ORDER BY id`,
-    )
-    return (
-      ownRows.length === otherRows.length &&
-      ownRows.every((row, index) => {
-        const otherRow = otherRows[index]
-        return (
-          row.id === otherRow.id &&
-          row.title === otherRow.title &&
-          row.content === otherRow.content &&
-          row.created_at === otherRow.created_at &&
-          row.updated_at === otherRow.updated_at
-        )
-      })
     )
   }
 
@@ -203,6 +193,28 @@ export class NotesDatabase {
     }
   }
 
+  /** Returns the patchset that turns `base` into this database, updating `base`. */
+  patchsetFrom(base: NotesDatabase) {
+    base.startPatchset()
+    const ownIds = this.noteIds()
+    for (const id of base.noteIds()) {
+      if (!ownIds.has(id)) base.remove(id)
+    }
+    for (const note of this.list()) {
+      base.connection.exec({
+        sql: `INSERT INTO notes (id, title, content, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT (id) DO UPDATE SET
+                title = excluded.title,
+                content = excluded.content,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at`,
+        bind: [note.id, note.title, note.content, note.createdAt, note.updatedAt],
+      })
+    }
+    return base.patchset()
+  }
+
   applyPatchset(patchset: Uint8Array) {
     if (!patchset.byteLength) return
     const data = this.sqlite3.wasm.allocFromTypedArray(patchset)
@@ -252,7 +264,6 @@ export class NotesDatabase {
     const hasFormat = this.connection.selectValue(
       "SELECT count(*) FROM pragma_table_info('notes') WHERE name = 'format'",
     )
-    const userVersion = this.connection.selectValue('PRAGMA user_version')
     if (hasFormat) {
       this.connection.exec(`
         BEGIN;
@@ -270,11 +281,11 @@ export class NotesDatabase {
         COMMIT;
       `)
     }
-    const migratedVersion = this.connection.selectValue('PRAGMA user_version')
-    if (typeof migratedVersion !== 'number' || migratedVersion > 3) {
+    const userVersion = this.connection.selectValue('PRAGMA user_version')
+    if (typeof userVersion !== 'number' || userVersion > 3) {
       throw new Error(`Unsupported notes database version: ${userVersion}`)
     }
-    if (migratedVersion < 3) {
+    if (userVersion < 3) {
       this.connection.exec(`
         BEGIN;
         CREATE VIRTUAL TABLE notes_fts USING fts5(
